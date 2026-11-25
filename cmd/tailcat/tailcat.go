@@ -21,6 +21,7 @@ import (
 	neturl "net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -29,6 +30,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/peterbourgon/ff/v4"
@@ -982,14 +985,36 @@ func clientMode(logf logger.Logf, connStr, optDest string) error {
 	if err != nil {
 		log.Fatalf("Dial: %v", err)
 	}
+
+	// OpenSSH sends its ProxyCommand SIGHUP as ssh exits, often before
+	// we've read EOF from stdin and sent our half-close FIN below. Dying
+	// from the signal would lose that FIN (there's no kernel TCP stack
+	// to send it after we exit), leaving the server holding the
+	// connection open forever. So on SIGHUP, SIGTERM, or SIGINT, close
+	// the connection and drain it like a normal exit. A second signal
+	// kills the process the usual way.
+	var signaled atomic.Bool
+	sigc := make(chan os.Signal, 1)
+	signals := []os.Signal{syscall.SIGHUP, syscall.SIGTERM, os.Interrupt}
+	signal.Notify(sigc, signals...)
+	go func() {
+		<-sigc
+		signal.Reset(signals...)
+		signaled.Store(true)
+		c.Close()
+	}()
+
 	go func() {
 		_, err := io.Copy(c, os.Stdin)
+		if signaled.Load() {
+			return
+		}
 		if err != nil {
 			log.Fatal(err)
 		}
 		// Half-close: tell the server we're done sending so it can
 		// respond to a complete request, netcat style.
-		if err := c.(*gonet.TCPConn).CloseWrite(); err != nil {
+		if err := c.(*gonet.TCPConn).CloseWrite(); err != nil && !signaled.Load() {
 			log.Fatal(err)
 		}
 	}()
@@ -1000,7 +1025,7 @@ func clientMode(logf logger.Logf, connStr, optDest string) error {
 	// there's no kernel to flush unsent packets after we exit, and
 	// exiting earlier (as this code once did, after a hopeful sleep)
 	// can lose data in flight in either direction.
-	if _, err := io.Copy(os.Stdout, c); err != nil {
+	if _, err := io.Copy(os.Stdout, c); err != nil && !signaled.Load() {
 		log.Fatal(err)
 	}
 
@@ -1012,6 +1037,9 @@ func clientMode(logf logger.Logf, connStr, optDest string) error {
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer drainCancel()
 	cl.DrainTCP(drainCtx)
+	if signaled.Load() {
+		os.Exit(1)
+	}
 	return nil
 }
 
