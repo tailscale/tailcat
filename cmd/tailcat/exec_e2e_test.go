@@ -8,10 +8,13 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -47,6 +50,64 @@ func TestServeExec(t *testing.T) {
 	want := payload + "peer=" + strings.TrimSpace(string(pub)) + "\n"
 	if got != want {
 		t.Errorf("client got %q; want %q", got, want)
+	}
+}
+
+// TestClientSIGHUPClosesConn verifies that a client killed by SIGHUP,
+// as OpenSSH does to its ProxyCommand when ssh exits, still closes its
+// connection to the server. Before the client handled the signal, it
+// died without sending a FIN, and the server's end of the connection
+// stayed open forever.
+func TestClientSIGHUPClosesConn(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("no sh in $PATH: %v", err)
+	}
+	e := newTestEnv(t)
+	marker := filepath.Join(t.TempDir(), "closed")
+	_, addr, serverStderr := e.startServer("serve", "exec", "--", "sh", "-c", `echo ready; cat >/dev/null; touch "$0"`, marker)
+
+	client := e.cmd("--key=new", "--derpmap-url="+e.derpMapURL, addr, "4321")
+	stdin, err := client.StdinPipe() // held open, so the client never sees EOF
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	stdout, err := client.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clientStderr lockedBuf
+	client.Stderr = &clientStderr
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Process.Kill() })
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if line != "ready\n" {
+		t.Fatalf("client read %q, %v; want ready\nclient stderr:\n%s\nserver stderr:\n%s", line, err, clientStderr.String(), serverStderr.String())
+	}
+	if err := client.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- client.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("client did not exit after SIGHUP\nclient stderr:\n%s", clientStderr.String())
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server's command never saw EOF after the client's SIGHUP\nserver stderr:\n%s", serverStderr.String())
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
