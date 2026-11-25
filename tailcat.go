@@ -390,6 +390,7 @@ type locoBackend struct {
 
 	mu           sync.Mutex
 	clients      map[key.NodePublic]*tailcfg.Node // for the server
+	clientByAddr map[netip.Addr]key.NodePublic    // for the server; index of clients by tailcat address
 	nextClientID tailcfg.NodeID                   // for the server; never reused after a removal
 	pendingAllow map[key.NodePublic]bool          // client keys with an allowClient call in flight
 	nm           *netmap.NetworkMap
@@ -1605,12 +1606,8 @@ func (b *locoBackend) peerByIP(dst netip.Addr) (_ key.NodePublic, ok bool) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for k := range b.clients {
-		if tcAddrForKey(k) == dst {
-			return k, true
-		}
-	}
-	return key.NodePublic{}, false
+	k, ok := b.clientByAddr[dst]
+	return k, ok
 }
 
 // peerForIP is the [wgengine.Engine.SetPeerForIPFunc] callback,
@@ -1882,6 +1879,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 		HomeDERP:   b.derpRegionID(),
 	})
 	mak.Set(&b.clientInstance, src, inst)
+	mak.Set(&b.clientByAddr, tcAddrForKey(src), src)
 	b.setNetworkMapLocked()
 
 	// No engine reconfig needed: the WireGuard device learns about the
@@ -1934,6 +1932,7 @@ func (b *locoBackend) removeClientLocked(k key.NodePublic) bool {
 	}
 	delete(b.clients, k)
 	delete(b.clientInstance, k)
+	delete(b.clientByAddr, tcAddrForKey(k))
 	b.setNetworkMapLocked()
 	return true
 }
