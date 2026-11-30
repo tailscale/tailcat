@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build windows && !ts_omit_ssh
+//go:build !unix && !ts_omit_ssh
 
 package main
 
@@ -12,8 +12,9 @@ import (
 )
 
 // execSSH runs the ssh client as a child process with inherited stdio,
-// since Windows has no exec. On success it exits the whole process with
-// ssh's exit status; it only returns on failure to run ssh at all.
+// since Windows and Plan 9 have no exec. On success it exits the whole
+// process with ssh's exit status; it only returns on failure to run ssh
+// at all.
 func execSSH(sshExe string, argv []string) error {
 	cmd := exec.Command(sshExe, argv[1:]...)
 	cmd.Stdin = os.Stdin

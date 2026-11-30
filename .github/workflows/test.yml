@@ -104,7 +104,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        goos: [freebsd, openbsd]
+        include:
+          - {goos: freebsd, goarch: amd64}
+          - {goos: openbsd, goarch: amd64}
+          - {goos: plan9, goarch: '386'}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,17 +115,18 @@ jobs:
         with:
           go-version-file: go.mod
       # README's install table lists the BSDs as supported by building
-      # from source, so check that they at least keep cross-compiling:
-      # everything untagged (the go install path), and cmd/tailcat with
-      # the release build tags that INSTALL.md recommends to packagers.
+      # from source, so check that they (and Plan 9) at least keep
+      # cross-compiling: everything untagged (the go install path), and
+      # cmd/tailcat with the release build tags that INSTALL.md
+      # recommends to packagers.
       - run: go build ./...
         env:
           GOOS: ${{ matrix.goos }}
-          GOARCH: amd64
+          GOARCH: ${{ matrix.goarch }}
       - run: go build -o /dev/null -tags "$(cat build-tags.txt)" ./cmd/tailcat
         env:
           GOOS: ${{ matrix.goos }}
-          GOARCH: amd64
+          GOARCH: ${{ matrix.goarch }}
   wasm:
     runs-on: ubuntu-latest
     steps:
