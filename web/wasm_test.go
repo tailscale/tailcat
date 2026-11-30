@@ -541,3 +541,113 @@ func TestBrowserReceivesTextUI(t *testing.T) {
 	}
 	checkPageErrors(t, runCtx)
 }
+
+// TestBrowserSaveFileCancelAndFallback verifies two browser UI paths
+// on an incoming connection: canceling showSaveFilePicker leaves the
+// unread stream open and re-enables the action buttons, and browsers
+// without showSaveFilePicker (Safari, Firefox) fall back to saving a
+// Blob download cleanly.
+func TestBrowserSaveFileCancelAndFallback(t *testing.T) {
+	bin := preflight(t)
+	dm := integration.RunDERPAndSTUN(t, mkLogf(t, "derpstun"), "127.0.0.1")
+	srv := newWebServer(t, dm)
+
+	browserCtx := launchChrome(t, bin)
+	runCtx, cancelRun := context.WithTimeout(browserCtx, 120*time.Second)
+	t.Cleanup(cancelRun)
+
+	var gotAddr bool
+	var addr string
+	if err := chromedp.Run(runCtx,
+		chromedp.Navigate(srv.URL+"/?mode=listen"),
+		chromedp.Poll("window.tcTest && window.tcTest.listenAddr !== null", &gotAddr,
+			chromedp.WithPollingTimeout(90*time.Second)),
+		chromedp.Evaluate("window.tcTest.listenAddr", &addr),
+	); err != nil {
+		t.Fatalf("chromedp run: %v", err)
+	}
+	if !gotAddr || !strings.HasPrefix(addr, "tc") {
+		t.Fatalf("browser listener never produced an address (gotAddr=%v addr=%q)", gotAddr, addr)
+	}
+
+	cl := &tailcat.Client{
+		Server:     tailcat.Addr(addr),
+		Logf:       mkLogf(t, "client"),
+		DERPMapURL: srv.URL + "/derpmap.json",
+	}
+	t.Cleanup(func() { cl.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	for {
+		pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
+		_, err := cl.Ping(pctx)
+		pcancel()
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("Ping never succeeded: %v", err)
+		}
+	}
+
+	data := make([]byte, 128<<10)
+	rand.Read(data)
+	wantSum := sha256.Sum256(data)
+
+	conn, err := cl.DialTCPPort(ctx, 1)
+	if err != nil {
+		t.Fatalf("DialTCPPort: %v", err)
+	}
+	writeDone := make(chan error, 1)
+	go func() {
+		if _, err := conn.Write(data); err != nil {
+			writeDone <- err
+			return
+		}
+		writeDone <- conn.(interface{ CloseWrite() error }).CloseWrite()
+	}()
+
+	const saveBtn = `//button[text()="Save incoming file…"]`
+	var reenabled, blobDone bool
+	var blobHex string
+	if err := chromedp.Run(runCtx,
+		chromedp.WaitVisible(saveBtn),
+		// 1. Simulate canceling the save picker before any read occurs.
+		chromedp.Evaluate(`window.showSaveFilePicker = async () => { throw new DOMException("User canceled", "AbortError"); }; true`, nil),
+		chromedp.Click(saveBtn),
+		chromedp.Poll(`document.evaluate('`+saveBtn+`', document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue.disabled === false`, &reenabled,
+			chromedp.WithPollingTimeout(10*time.Second)),
+		// 2. Simulate Safari/Firefox (no showSaveFilePicker) and capture the Blob passed to URL.createObjectURL.
+		chromedp.Evaluate(`(() => {
+			delete window.showSaveFilePicker;
+			window.__savedBlobSha256 = null;
+			URL.createObjectURL = (blob) => {
+				blob.arrayBuffer().then(async (buf) => {
+					const digest = await crypto.subtle.digest("SHA-256", buf);
+					window.__savedBlobSha256 = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+				});
+				return "blob:test-noop";
+			};
+			HTMLAnchorElement.prototype.click = function() {};
+			return true;
+		})()`, nil),
+		chromedp.Click(saveBtn),
+		chromedp.Poll(`window.__savedBlobSha256 !== null`, &blobDone,
+			chromedp.WithPollingTimeout(60*time.Second)),
+		chromedp.Evaluate(`window.__savedBlobSha256`, &blobHex),
+	); err != nil {
+		t.Fatalf("chromedp run: %v", err)
+	}
+
+	if err := <-writeDone; err != nil {
+		t.Fatalf("sender write/CloseWrite: %v", err)
+	}
+	if _, err := io.Copy(io.Discard, conn); err != nil {
+		t.Fatalf("reading to EOF: %v", err)
+	}
+	if want := hex.EncodeToString(wantSum[:]); blobHex != want {
+		t.Errorf("fallback blob sha256 = %s; want %s", blobHex, want)
+	}
+	checkPageErrors(t, runCtx)
+}
