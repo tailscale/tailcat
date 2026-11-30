@@ -167,30 +167,72 @@ function onConnection(conn) {
   const progress = document.createElement("span");
   li.append(btn, " ", textBtn, " ", progress);
   $("incoming").append(li);
-  const chose = () => {
-    btn.disabled = true;
-    textBtn.disabled = true;
+  const setButtonsDisabled = (disabled) => {
+    btn.disabled = disabled;
+    textBtn.disabled = disabled;
   };
   textBtn.onclick = () => {
-    chose();
+    setButtonsDisabled(true);
     receiveText(conn, li, progress);
   };
   btn.onclick = async () => {
-    chose();
+    setButtonsDisabled(true);
+    if (typeof globalThis.showSaveFilePicker === "function") {
+      let handle;
+      try {
+        // Pick the destination before reading from conn: the pull-based
+        // conn.read means the sender stalls on TCP backpressure while
+        // the user chooses a file, so canceling the picker leaves the
+        // unread stream intact for another attempt.
+        handle = await globalThis.showSaveFilePicker({ suggestedName: "tailcat-download" });
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          setButtonsDisabled(false);
+          return;
+        }
+        conn.close();
+        progress.textContent = "failed: " + err.message;
+        window.tcTest.errors.push(String(err));
+        return;
+      }
+      try {
+        const w = await handle.createWritable();
+        let n = 0;
+        for (let chunk; (chunk = await conn.read()) !== null; ) {
+          await w.write(chunk);
+          n += chunk.length;
+          progress.textContent = `${n} bytes`;
+        }
+        await w.close();
+        conn.close();
+        progress.textContent = `done, ${n} bytes`;
+      } catch (err) {
+        conn.close();
+        progress.textContent = "failed: " + err.message;
+        window.tcTest.errors.push(String(err));
+      }
+      return;
+    }
+    // Safari and Firefox do not implement showSaveFilePicker; buffer
+    // the incoming stream into a Blob and trigger an <a download>.
     try {
-      // Stream to disk. The pull-based conn.read means the sender
-      // stalls on TCP backpressure while the user picks a file, and
-      // while the disk keeps up; nothing is buffered in memory.
-      const handle = await showSaveFilePicker({ suggestedName: "tailcat-download" });
-      const w = await handle.createWritable();
+      const chunks = [];
       let n = 0;
       for (let chunk; (chunk = await conn.read()) !== null; ) {
-        await w.write(chunk);
+        chunks.push(chunk);
         n += chunk.length;
         progress.textContent = `${n} bytes`;
       }
-      await w.close();
       conn.close();
+      const url = URL.createObjectURL(new Blob(chunks, { type: "application/octet-stream" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "tailcat-download";
+      a.style.display = "none";
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
       progress.textContent = `done, ${n} bytes`;
     } catch (err) {
       conn.close();
@@ -221,6 +263,7 @@ async function receiveText(conn, li, progress) {
     const text = new TextDecoder().decode(all);
     const box = document.createElement("code");
     box.className = "recv-text";
+    box.dir = "auto";
     box.textContent = text;
     const copyBtn = document.createElement("button");
     copyBtn.textContent = "Copy";
