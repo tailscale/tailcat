@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -644,17 +645,18 @@ func TestDisconnectClient(t *testing.T) {
 // used to keep that path, so its WireGuard handshake response could go
 // to a dead port and the new client waited for the handshake retry,
 // about 5 s.
+//
+// It runs in a [synctest] bubble on an in-memory network, so its time
+// is fake: the sleeps and timeouts cost nothing, and a 5 s handshake
+// retry is measured exactly.
 func TestClientRestartSameKey(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, testClientRestartSameKey)
+}
 
-	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
-	reg := dm.Regions[1]
-	if reg == nil {
-		t.Fatal("no region 1 in derpmap")
-	}
-
-	s := &Server{Key: key.NewNode(), Logf: mkLogger(t, "server"), Region: reg}
-	t.Cleanup(func() { s.Close() })
+func testClientRestartSameKey(t *testing.T) {
+	mn := newMemNetForTest(t)
+	s := mn.newServer(t, "server")
 	s.OnTCP = func(port uint16) func(net.Conn) {
 		if port != 80 {
 			return nil
@@ -719,8 +721,7 @@ func TestClientRestartSameKey(t *testing.T) {
 		}
 	}
 
-	prev := &Client{Server: s.TailcatAddr(), Key: nodeKey, Logf: mkLogger(t, "client0")}
-	t.Cleanup(func() { prev.Close() })
+	prev := mn.newClient(t, s, nodeKey, "client0")
 	PingForTest(t, s, prev)
 	if _, err := dial(prev, 10*time.Second); err != nil {
 		t.Fatalf("client0: %v", err)
@@ -745,8 +746,7 @@ func TestClientRestartSameKey(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 
 		name := fmt.Sprintf("client%d", i)
-		c := &Client{Server: s.TailcatAddr(), Key: nodeKey, Logf: mkLogger(t, name)}
-		t.Cleanup(func() { c.Close() })
+		c := mn.newClient(t, s, nodeKey, name)
 
 		// Hand the new process's meow to the server before the client goes
 		// on the network. Once it is up, the client advertises its endpoints,

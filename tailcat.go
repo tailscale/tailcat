@@ -78,6 +78,7 @@ import (
 	"tailscale.com/net/dns"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/netns"
+	"tailscale.com/net/netx"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/tailcfg"
@@ -374,6 +375,7 @@ type locoBackend struct {
 	presharedKey   PresharedKey
 	hybrid         bool // whether to use the hybrid post-quantum WireGuard handshake
 	isServer       bool
+	testNet        *testNetwork // or nil to use the OS network
 
 	// discoPublic returns the node's disco public key, memoized to
 	// avoid redoing the curve25519 derivation for every client that
@@ -524,6 +526,8 @@ type Server struct {
 	AllowClient func(k key.NodePublic) bool
 
 	lb *locoBackend // non-nil once Start has been called
+
+	testNet *testNetwork // or nil to use the OS network; set by tests before Start
 
 	// startMu serializes Start and the implicit start in Listen.
 	startMu sync.Mutex
@@ -702,13 +706,14 @@ func (s *Server) startLocked(ctx context.Context) error {
 	lb.dm = &tailcfg.DERPMap{}
 	mak.Set(&lb.dm.Regions, reg.RegionID, reg)
 	lb.allowClient = s.AllowClient
+	lb.testNet = s.testNet
 
 	sys := &lb.sys
 	bus := eventbus.New()
 	sys.Set(bus)
 	sys.Set(health.NewTracker(bus))
 
-	sys.Set(newNetMon(bus, logf))
+	sys.Set(newNetMon(bus, logf, lb.testNet))
 
 	dialer := &tsdial.Dialer{Logf: logf} // mutated below (before used)
 	sys.Set(dialer)
@@ -2034,11 +2039,24 @@ func newNetstack(logf logger.Logf, sys *tsd.System) (*netstack.Impl, error) {
 // netmonNew is netmon.New, replaced in tests.
 var netmonNew = netmon.New
 
+// testNetwork replaces the OS network for a [Server] or [Client] in tests,
+// such as with an in-memory network in a [testing/synctest] bubble.
+type testNetwork struct {
+	packetListener nettype.PacketListener // creates magicsock's UDP sockets
+	derpDialer     netx.DialFunc          // dials TCP connections to DERP servers
+}
+
 // newNetMon returns a network monitor for bus. If the OS network state
 // can't be monitored, such as in sandboxes without netlink access, it
 // returns a static monitor instead. Tailcat's userspace network stack
 // works without one; it just can't react to network changes.
-func newNetMon(bus *eventbus.Bus, logf logger.Logf) *netmon.Monitor {
+//
+// With a non-nil tn, it always returns a static monitor, as the OS's
+// network changes don't apply to the test network.
+func newNetMon(bus *eventbus.Bus, logf logger.Logf, tn *testNetwork) *netmon.Monitor {
+	if tn != nil {
+		return netmon.NewStatic()
+	}
 	netMon, err := netmonNew(bus, logf)
 	if err != nil {
 		logf("can't monitor network changes, continuing without: %v", err)
@@ -2071,6 +2089,10 @@ func createEngine(logf logger.Logf, lb *locoBackend) (err error) {
 	// call-me-maybe messages that advertise our UDP endpoints (see
 	// locoBackend.advertiseEndpoints).
 	conf.ForceDiscoKey = discoPrivateForNode(lb.priv)
+	if tn := lb.testNet; tn != nil {
+		conf.TestOnlyPacketListener = tn.packetListener
+		conf.TestOnlyDERPDialer = tn.derpDialer
+	}
 	netns.SetEnabled(false)
 	e, err := wgengine.NewUserspaceEngine(logf, conf)
 	if err != nil {
@@ -2115,6 +2137,7 @@ type Client struct {
 	DERPMapCache DERPMapCache
 
 	lb       *locoBackend
+	testNet  *testNetwork  // or nil to use the OS network; set by tests before first use
 	ci       ConnInfo      // of server
 	meowWait chan struct{} // closed on first meowed message from server
 
@@ -2175,13 +2198,14 @@ func (c *Client) initLocked() error {
 	lb.serverPub = ci.ServerPublic.NodePublic
 	lb.serverDiscoPub = ci.ServerDiscoPublic.DiscoPublic
 	lb.hybrid = ci.Hybrid
+	lb.testNet = c.testNet
 
 	sys := &lb.sys
 	bus := eventbus.New()
 	sys.Set(bus)
 	sys.Set(health.NewTracker(bus))
 
-	sys.Set(newNetMon(bus, logf))
+	sys.Set(newNetMon(bus, logf, lb.testNet))
 
 	dialer := &tsdial.Dialer{Logf: logf} // mutated below (before used)
 	sys.Set(dialer)
