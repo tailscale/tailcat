@@ -10,9 +10,9 @@ require (
 	github.com/google/go-cmp v0.7.0
 	github.com/klauspost/compress v1.20.2
 	github.com/peterbourgon/ff/v4 v4.0.0-beta.1
-	github.com/pkg/sftp v1.13.11
+	github.com/pkg/sftp v1.13.13
 	github.com/tailscale/gliderssh v0.3.4-0.20261026144310-31f7cf365d3a
-	github.com/tailscale/wireguard-go v0.0.0-20261117232807-a1800e9c5305
+	github.com/tailscale/wireguard-go v0.0.0-20261125191149-d74d4ff62061
 	github.com/toqueteos/webbrowser v1.2.1
 	github.com/u-root/u-root v0.16.0
 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745
@@ -21,8 +21,8 @@ require (
 	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba
 	golang.org/x/net v0.62.0
 	golang.org/x/sys v0.50.0
-	gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e
-	tailscale.com v1.105.0-pre.0.20261118173401-6a92f86aceb2
+	gvisor.dev/gvisor v0.0.0-20261129202619-2c60c87d5cf0
+	tailscale.com v1.107.0-pre.0.20261201224323-cd4f62139953
 )
 
 require (
@@ -62,7 +62,7 @@ require (
 	github.com/go-json-experiment/json v0.0.0-20260820222146-c27c302e5fc3 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/go4org/hashtriemap v0.0.0-20260925222741-44e5305f85d9 // indirect
-	github.com/go4org/plan9netshell v0.0.0-20250324183649-788daa080737 // indirect
+	github.com/go4org/plan9netshell v0.0.0-20261130214832-f7dfc18b3ab6 // indirect
 	github.com/gobwas/httphead v0.1.0 // indirect
 	github.com/gobwas/pool v0.2.1 // indirect
 	github.com/gobwas/ws v1.4.0 // indirect
