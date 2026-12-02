@@ -395,6 +395,15 @@ type locoBackend struct {
 	nm           *netmap.NetworkMap
 	eps          []netip.AddrPort // our current local UDP endpoints, sorted
 	closeOnce    sync.Once
+
+	// clientInstance is, for the server, the meow instance ID last seen
+	// from each client in clients. It has an entry exactly when clients
+	// does, which is zero for a client too old to send one.
+	clientInstance map[key.NodePublic]meowInstanceID
+
+	// meowInstance is, for a client, the instance ID it sends in its
+	// meow pings.
+	meowInstance meowInstanceID
 }
 
 func (b *locoBackend) derpRegionID() tailcfg.DERPRegionID {
@@ -715,12 +724,13 @@ func (s *Server) startLocked(ctx context.Context) error {
 			return true // server ignores meowed
 		}
 		if _, discoPub, ok := ParseMeowPing(pkt); ok {
+			inst := parseMeowInstance(pkt)
 			mc := lb.sys.MagicSock.Get()
 			go func() {
 				// Only reply once the client is fully added as a peer:
 				// "meowed" is the ack that tells the client it can
 				// start dialing. Disallowed clients get no reply.
-				if lb.onMeow(src, discoPub) {
+				if lb.onMeow(src, discoPub, inst) {
 					mc.SendDERPPacketTo(src, regionID, EncodeMeowed())
 				}
 			}()
@@ -1810,15 +1820,26 @@ func (lb *locoBackend) Start() error {
 	return nil
 }
 
-// onMeow handles a MeowPing from the client with node key src and
-// disco key discoPub, adding it as a WireGuard peer. It reports
-// whether the client is allowed and configured, meaning a "meowed"
-// acknowledgment may be sent.
-func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic) bool {
+// onMeow handles a MeowPing from the client with node key src, disco
+// key discoPub, and instance ID inst, adding it as a WireGuard peer. It
+// reports whether the client is allowed and configured, meaning a
+// "meowed" acknowledgment may be sent.
+//
+// A meow from a known client with a different instance ID comes from a
+// new process using the same node key, such as a restarted client. The
+// server then stops trusting the old process's direct path (see
+// resetClientPathLocked).
+func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst meowInstanceID) bool {
 	b.logf("got meow from %v", src.String())
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, ok := b.clients[src]; ok {
+		if b.clientInstance[src] != inst {
+			b.logf("client %v restarted; resetting its path", src.ShortString())
+			b.clientInstance[src] = inst
+			b.resetClientPathLocked(src)
+			go b.advertiseEndpoints()
+		}
 		return true
 	}
 	if b.allowClient != nil {
@@ -1860,6 +1881,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic) bool 
 		AllowedIPs: []netip.Prefix{pfxOf(tcAddrForKey(src))},
 		HomeDERP:   b.derpRegionID(),
 	})
+	mak.Set(&b.clientInstance, src, inst)
 	b.setNetworkMapLocked()
 
 	// No engine reconfig needed: the WireGuard device learns about the
@@ -1911,8 +1933,33 @@ func (b *locoBackend) removeClientLocked(k key.NodePublic) bool {
 		return false
 	}
 	delete(b.clients, k)
+	delete(b.clientInstance, k)
 	b.setNetworkMapLocked()
 	return true
+}
+
+// resetClientPathLocked makes magicsock stop trusting the direct UDP
+// path it has for the connected client k, which may lead to an earlier
+// process using k. Otherwise the server would keep sending only to that
+// path, including its WireGuard handshake response to the new process,
+// which would then wait about 5 s for the handshake retry (see issue
+// #199). Until a new direct path is confirmed, magicsock also sends
+// over DERP.
+//
+// Magicsock does this when a peer's disco key changes, but that can't
+// signal a restarted client: its disco key is derived from its node key,
+// so it's the same in every process. Instead, this briefly gives
+// magicsock a throwaway disco key for k and then the real one again.
+// Each change resets the path in place. Removing and re-adding k
+// wouldn't work, because the WireGuard peer would keep sending through
+// the removed magicsock endpoint. b.mu must be held.
+func (b *locoBackend) resetClientPathLocked(k key.NodePublic) {
+	n := b.clients[k]
+	mc := b.sys.MagicSock.Get()
+	tmp := n.Clone()
+	tmp.DiscoKey = key.NewDisco().Public()
+	mc.UpsertPeer(tmp.View())
+	mc.UpsertPeer(n.View())
 }
 
 func (b *locoBackend) Status() *ipnstate.Status {
@@ -2123,6 +2170,7 @@ func (c *Client) initLocked() error {
 		return errors.New("legacy tailcat address lacks a separate disco key; generate a new address with an updated tailcat server")
 	}
 	lb := newLocoBackend(c.nodeKeyLocked(), ci.PresharedKey)
+	cryptorand.Read(lb.meowInstance[:])
 	lb.logf = logf
 	lb.dm = &tailcfg.DERPMap{}
 	lb.serverPub = ci.ServerPublic.NodePublic
@@ -2333,7 +2381,7 @@ func (c *Client) ping(ctx context.Context) (PingResult, error) {
 
 	dstNode := c.ci.ServerPublic.NodePublic
 	derpRegion := c.lb.derpRegionID()
-	pkt := EncodeMeowPing(c.lb.pub, mc.DiscoPublicKey())
+	pkt := appendMeowInstance(EncodeMeowPing(c.lb.pub, mc.DiscoPublicKey()), c.lb.meowInstance)
 
 	// DERP delivery is best effort: the relay drops packets sent to a
 	// key that isn't connected yet, so the ping (or its ack) is lost
