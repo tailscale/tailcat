@@ -1831,8 +1831,14 @@ func (lb *locoBackend) Start() error {
 // resetClientPathLocked).
 func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst meowInstanceID) bool {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if _, ok := b.clients[src]; ok {
+	_, known := b.clients[src]
+	defer func() {
+		b.mu.Unlock()
+		if !known {
+			b.logf("got meow from %v", src.String())
+		}
+	}()
+	if known {
 		if b.clientInstance[src] != inst {
 			b.logf("client %v restarted; resetting its path", src.ShortString())
 			b.clientInstance[src] = inst
@@ -1841,7 +1847,6 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 		}
 		return true
 	}
-	b.logf("got meow from %v", src.String())
 	if b.allowClient != nil {
 		if b.pendingAllow[src] {
 			// An earlier meow from src is still waiting on the

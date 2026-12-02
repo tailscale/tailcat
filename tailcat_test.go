@@ -2291,6 +2291,27 @@ func TestDialRecoversFromServerRestart(t *testing.T) {
 	}
 }
 
+func TestOnMeowLogsOutsideBackendLock(t *testing.T) {
+	t.Parallel()
+	b := &locoBackend{allowClient: func(key.NodePublic) bool { return false }}
+	logged := false
+	b.logf = func(format string, _ ...any) {
+		if format != "got meow from %v" {
+			return
+		}
+		logged = true
+		if !b.mu.TryLock() {
+			t.Error("got meow logged with the backend lock held")
+			return
+		}
+		b.mu.Unlock()
+	}
+	b.onMeow(key.NewNode().Public(), key.NewDisco().Public(), meowInstanceID{})
+	if !logged {
+		t.Fatal("missing got meow log")
+	}
+}
+
 func TestReannounceQuietOnKnownClient(t *testing.T) {
 	t.Parallel()
 
