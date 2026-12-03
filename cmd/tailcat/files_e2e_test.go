@@ -37,7 +37,7 @@ func runSFTPBatch(t *testing.T, e *testEnv, addr, batch string) ([]byte, error) 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sftp",
 		"-o", "StrictHostKeyChecking no",
-		"-o", "UserKnownHostsFile "+os.DevNull,
+		"-o", "UserKnownHostsFile /dev/null",
 		"-o", "LogLevel ERROR",
 		"-o", "ProxyCommand="+proxyCommand,
 		"-b", batchFile,

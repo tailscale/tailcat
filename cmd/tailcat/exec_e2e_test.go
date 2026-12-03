@@ -9,7 +9,6 @@ package main
 
 import (
 	"context"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -139,7 +138,7 @@ func TestServeSSHExec(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		t.Cleanup(cancel)
 		args := append([]string{
-			"-F", os.DevNull, // not the developer's ssh config: ControlMaster and friends
+			"-F", "/dev/null", // not the developer's ssh config: ControlMaster and friends
 			"-i", keyPath,
 			"-o", "IdentitiesOnly yes",
 			"-o", "UpdateHostKeys no",
