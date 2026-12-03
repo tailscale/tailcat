@@ -34,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"tailscale.com/envknob"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
 	"tailscale.com/syncs"
@@ -360,7 +361,7 @@ func TestTailcat(t *testing.T) {
 
 }
 
-// TestStatusReportsPeers checks that Server.Status reports connected clients.
+// TestStatusReportsPeers checks that each end reports its connected peer.
 func TestStatusReportsPeers(t *testing.T) {
 	t.Parallel()
 
@@ -379,28 +380,46 @@ func TestStatusReportsPeers(t *testing.T) {
 
 	c := &Client{Server: s.TailcatAddr(), Logf: mkLogger(t, "client")}
 	t.Cleanup(func() { c.Close() })
+	if got := c.Status(); got != nil {
+		t.Fatalf("Status before start = %v, want nil", got)
+	}
 	allow.Add(c.PublicKey())
 
 	// A successful ping means the server has fully added us as a peer.
 	PingForTest(t, s, c)
 
-	st := s.Status()
-	ps, ok := st.Peer[c.PublicKey()]
-	if !ok {
-		t.Fatalf("Status().Peer has no entry for client %v; got %d peer(s)", c.PublicKey(), len(st.Peer))
-	}
-	// The path may still be settling, so wait for CurAddr or Relay to show up.
-	deadline := time.Now().Add(10 * time.Second)
-	for ps.CurAddr == "" && ps.Relay == "" {
-		if time.Now().After(deadline) {
-			t.Fatalf("peer status has neither CurAddr nor Relay: %v", logger.AsJSON(ps))
+	checkPeer := func(status func() *ipnstate.Status, peer key.NodePublic) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			st := status()
+			if st == nil || st.Peer[peer] == nil {
+				t.Fatalf("Status missing peer %v: %v", peer, st)
+			}
+			ps := st.Peer[peer]
+			if ps.CurAddr != "" || ps.Relay != "" {
+				return
+			}
+			// The path may still be settling.
+			if time.Now().After(deadline) {
+				t.Fatalf("peer status has neither CurAddr nor Relay: %v", logger.AsJSON(ps))
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(10 * time.Millisecond)
-		if ps, ok = s.Status().Peer[c.PublicKey()]; !ok {
-			t.Fatalf("client %v disappeared from Status().Peer", c.PublicKey())
-		}
 	}
-	t.Logf("peer %v: CurAddr=%q Relay=%q", c.PublicKey(), ps.CurAddr, ps.Relay)
+	checkPeer(s.Status, c.PublicKey())
+	checkPeer(c.Status, s.Key.Public())
+
+	// A status poll may overlap shutdown.
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	c.Status()
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Status(); got != nil {
+		t.Fatalf("Status after close = %v, want nil", got)
+	}
 }
 
 // TestNetmonFallback checks that a Server and Client still work when the
