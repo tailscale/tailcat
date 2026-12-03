@@ -134,7 +134,7 @@ func sshArgv(sshExe, proxyCommand, identityFile, sshDst string, cmdArgs []string
 		sshExe,
 		"-o", "UpdateHostKeys no",
 		"-o", "StrictHostKeyChecking no",
-		"-o", "UserKnownHostsFile " + os.DevNull,
+		"-o", "UserKnownHostsFile /dev/null",
 		"-o", "LogLevel ERROR",
 		"-o", "ProxyCommand=" + proxyCommand,
 	}

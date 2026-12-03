@@ -116,7 +116,7 @@ func clientCPMode(recursive, preserve bool, portOrIPPort, identityFile string, a
 	argv = append(argv,
 		"-o", "UpdateHostKeys no",
 		"-o", "StrictHostKeyChecking no",
-		"-o", "UserKnownHostsFile "+os.DevNull,
+		"-o", "UserKnownHostsFile /dev/null",
 		"-o", "LogLevel ERROR",
 		"-o", "ProxyCommand="+proxyCommand,
 	)
