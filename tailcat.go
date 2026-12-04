@@ -2277,6 +2277,23 @@ func (c *Client) DERPRegion() *tailcfg.DERPRegion {
 	return c.ci.Region[0]
 }
 
+// Status returns the current WireGuard and DERP connection status. The server's
+// Peer entry reports its direct or relayed path, as in [Server.Status].
+// It returns nil before the client has started or after it has closed.
+func (c *Client) Status() *ipnstate.Status {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+	if !c.started {
+		return nil
+	}
+	select {
+	case <-c.lb.sys.Engine.Get().Done():
+		return nil
+	default:
+		return c.lb.Status()
+	}
+}
+
 // Close shuts down the client, closing the WireGuard engine and DERP connections.
 func (c *Client) Close() error {
 	// Don't hold startMu while closing the backend, so a slow
