@@ -847,6 +847,9 @@ func clientKey() key.NodePrivate {
 
 // newClient returns a [tailcat.Client] configured with the global
 // --derpmap-url flag and the disk DERP map cache.
+//
+// Opt in to re-announcing at the call site. SOCKS clients share a node
+// key, so an idle client's meow could steal DERP replies from an active one.
 func newClient(logf logger.Logf, addr tailcat.Addr, priv key.NodePrivate) *tailcat.Client {
 	return &tailcat.Client{
 		Server:       addr,
