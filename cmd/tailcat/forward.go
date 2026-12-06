@@ -188,7 +188,7 @@ func parseForwardSpec(bind, spec string) (forwardSpec, error) {
 		return mapping, nil
 	}
 	remoteAddr, err := netip.ParseAddrPort(target)
-	if err != nil {
+	if err != nil || remoteAddr.Port() == 0 {
 		return forwardSpec{}, fmt.Errorf("remote target %q is not a port or address:port", target)
 	}
 	mapping.target = remoteAddr
