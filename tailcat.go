@@ -91,6 +91,7 @@ import (
 	"tailscale.com/types/views"
 	"tailscale.com/util/eventbus"
 	"tailscale.com/util/mak"
+	"tailscale.com/util/set"
 	"tailscale.com/wgengine"
 	"tailscale.com/wgengine/filter"
 	"tailscale.com/wgengine/netstack"
@@ -390,9 +391,12 @@ type locoBackend struct {
 	// to allow all clients. Set before Start.
 	allowClient func(key.NodePublic) bool
 
+	closed chan struct{} // closed by Close
+
 	mu           sync.Mutex
-	clients      map[key.NodePublic]*tailcfg.Node // for the server
+	clients      map[key.NodePublic]*serverClient // for the server
 	clientByAddr map[netip.Addr]key.NodePublic    // for the server; index of clients by tailcat address
+	dormant      map[key.NodePublic]dormantClient // for the server; idle clients set aside by sweepIdleClients
 	nextClientID tailcfg.NodeID                   // for the server; never reused after a removal
 	pendingAllow map[key.NodePublic]bool          // client keys with an allowClient call in flight
 	nm           *netmap.NetworkMap
@@ -421,6 +425,7 @@ func (b *locoBackend) derpRegionID() tailcfg.DERPRegionID {
 
 func (b *locoBackend) Close() error {
 	b.closeOnce.Do(func() {
+		close(b.closed)
 		if b.ns != nil {
 			b.ns.Close()
 		}
@@ -631,6 +636,13 @@ type ConnPacketConn interface {
 // size; larger writes are not guaranteed to reach the peer.
 const MaxUDPPayload = 1232
 
+// clientIdleTimeout is how long a server's client can go without
+// any connection before the server sets it aside; see
+// [locoBackend.sweepIdleClients]. It's longer than the nine minutes
+// after which WireGuard drops an idle peer's keys and the peer itself,
+// so a client set aside has usually already lost that state.
+const clientIdleTimeout = 15 * time.Minute
+
 // DefaultUDPIdleTimeout is the amount of inactivity after which an incoming
 // UDP flow is closed.
 const DefaultUDPIdleTimeout = 2 * time.Minute
@@ -724,6 +736,16 @@ func (s *Server) startLocked(ctx context.Context) error {
 	lb.isServer = true
 	lb.onDERPRecv = func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) bool {
 		if !IsMeowPacket(pkt) {
+			if dc, ok := lb.takeDormant(src); ok {
+				// A client set aside by sweepIdleClients is
+				// sending again. Take it back as if it had
+				// meowed, which also asks AllowClient again.
+				// This packet is dropped, but WireGuard
+				// retransmits.
+				lb.logf("taking back idle client %v", src.ShortString())
+				go lb.onMeow(src, dc.disco, dc.inst)
+				return true
+			}
 			return false
 		}
 		if IsMeowedPacket(pkt) {
@@ -822,6 +844,7 @@ func (s *Server) startLocked(ctx context.Context) error {
 		lb.Close()
 		return err
 	}
+	go lb.sweepIdleClientsLoop()
 	return nil
 }
 
@@ -1087,6 +1110,7 @@ func newLocoBackend(priv key.NodePrivate, psk PresharedKey) *locoBackend {
 		addr:         addr,
 		addrPrefix:   addrPrefix,
 		presharedKey: psk,
+		closed:       make(chan struct{}),
 	}
 	lb.discoPublic = sync.OnceValue(func() key.DiscoPublic { return discoPrivateForNode(lb.priv).Public() })
 	return lb
@@ -1568,11 +1592,11 @@ func (b *locoBackend) peerConfig(k key.NodePublic) (_ wgcfg.PeerConfig, ok bool)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	n, ok := b.clients[k]
+	c, ok := b.clients[k]
 	if !ok {
 		return wgcfg.PeerConfig{}, false
 	}
-	return withPSK(n.AllowedIPs), true
+	return withPSK(c.node.AllowedIPs), true
 }
 
 // PeerKey returns the node public key of the peer at remote, the
@@ -1872,19 +1896,23 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 	}
 	id := b.nextClientID
 	b.nextClientID++
-	mak.Set(&b.clients, src, &tailcfg.Node{
-		ID:         id,
-		StableID:   tailcfg.StableNodeID(fmt.Sprint(id)),
-		Name:       fmt.Sprintf("client%d.tailcat.", id),
-		User:       100,
-		Key:        src,
-		DiscoKey:   discoPub,
-		Addresses:  []netip.Prefix{pfxOf(tcAddrForKey(src))},
-		AllowedIPs: []netip.Prefix{pfxOf(tcAddrForKey(src))},
-		HomeDERP:   b.derpRegionID(),
+	mak.Set(&b.clients, src, &serverClient{
+		node: &tailcfg.Node{
+			ID:         id,
+			StableID:   tailcfg.StableNodeID(fmt.Sprint(id)),
+			Name:       fmt.Sprintf("client%d.tailcat.", id),
+			User:       100,
+			Key:        src,
+			DiscoKey:   discoPub,
+			Addresses:  []netip.Prefix{pfxOf(tcAddrForKey(src))},
+			AllowedIPs: []netip.Prefix{pfxOf(tcAddrForKey(src))},
+			HomeDERP:   b.derpRegionID(),
+		},
+		lastBusy: time.Now(),
 	})
 	mak.Set(&b.clientInstance, src, inst)
 	mak.Set(&b.clientByAddr, tcAddrForKey(src), src)
+	delete(b.dormant, src) // in case it restarted while set aside
 	b.setNetworkMapLocked()
 
 	// No engine reconfig needed: the WireGuard device learns about the
@@ -1916,8 +1944,8 @@ func (b *locoBackend) setNetworkMapLocked() {
 			HomeDERP:   derpRegion,
 		}).View(),
 	}
-	for _, n := range b.clients {
-		nm.Peers = append(nm.Peers, n.View())
+	for _, c := range b.clients {
+		nm.Peers = append(nm.Peers, c.node.View())
 	}
 	slices.SortFunc(nm.Peers, func(a, b tailcfg.NodeView) int {
 		return cmp.Compare(a.ID(), b.ID())
@@ -1930,8 +1958,13 @@ func (b *locoBackend) setNetworkMapLocked() {
 
 // removeClientLocked forgets the connected client k, if any, dropping
 // it from the network map so magicsock and netstack no longer know
-// it. It reports whether k was connected. b.mu must be held.
+// it. It reports whether k was connected, counting a client set aside
+// by sweepIdleClients. b.mu must be held.
 func (b *locoBackend) removeClientLocked(k key.NodePublic) bool {
+	if _, ok := b.dormant[k]; ok {
+		delete(b.dormant, k)
+		return true
+	}
 	if _, ok := b.clients[k]; !ok {
 		return false
 	}
@@ -1958,12 +1991,103 @@ func (b *locoBackend) removeClientLocked(k key.NodePublic) bool {
 // wouldn't work, because the WireGuard peer would keep sending through
 // the removed magicsock endpoint. b.mu must be held.
 func (b *locoBackend) resetClientPathLocked(k key.NodePublic) {
-	n := b.clients[k]
+	n := b.clients[k].node
 	mc := b.sys.MagicSock.Get()
 	tmp := n.Clone()
 	tmp.DiscoKey = key.NewDisco().Public()
 	mc.UpsertPeer(tmp.View())
 	mc.UpsertPeer(n.View())
+}
+
+// serverClient is a server's record of a connected client.
+type serverClient struct {
+	node     *tailcfg.Node // its entry in the server's network map
+	lastBusy time.Time     // when it was added or last seen with a netstack connection
+}
+
+// sweepIdleClientsLoop calls sweepIdleClients periodically until b is
+// closed.
+func (b *locoBackend) sweepIdleClientsLoop() {
+	t := time.NewTicker(clientIdleTimeout / 4)
+	defer t.Stop()
+	for {
+		select {
+		case <-b.closed:
+			return
+		case now := <-t.C:
+			b.sweepIdleClients(now)
+		}
+	}
+}
+
+// sweepIdleClients sets aside every client that, as of now, has gone
+// clientIdleTimeout without any netstack connection (TCP or UDP, in
+// any state), moving it from b.clients to b.dormant.
+//
+// Without this, the server would keep every client it ever added,
+// each with a network map entry and magicsock state, and "tailcat ssh"
+// uses a new key for every run. But the server can't tell a client
+// that's gone from one that's only quiet, and a client meows just
+// once, when it first dials. So instead of forgetting an idle client,
+// the server keeps only its keys, and onDERPRecv takes it back when it
+// sends again. A client quiet for that long has no trusted direct path
+// left, so its first packets come over DERP.
+func (b *locoBackend) sweepIdleClients(now time.Time) {
+	busy := set.Set[netip.Addr]{}
+	for _, ep := range tcpipStackOf(b.ns).RegisteredEndpoints() {
+		ie, ok := ep.(interface{ Info() tcpip.EndpointInfo })
+		if !ok {
+			continue
+		}
+		info, ok := ie.Info().(*stack.TransportEndpointInfo)
+		if !ok || info.ID.RemoteAddress.Len() != 16 {
+			continue
+		}
+		busy.Add(netip.AddrFrom16(info.ID.RemoteAddress.As16()))
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	for k, c := range b.clients {
+		addr := tcAddrForKey(k)
+		if busy.Contains(addr) {
+			c.lastBusy = now
+			continue
+		}
+		if now.Sub(c.lastBusy) < clientIdleTimeout {
+			continue
+		}
+		mak.Set(&b.dormant, k, dormantClient{disco: c.node.DiscoKey, inst: b.clientInstance[k]})
+		delete(b.clients, k)
+		delete(b.clientByAddr, addr)
+		delete(b.clientInstance, k)
+		n++
+	}
+	if n > 0 {
+		b.logf("set aside %d idle clients", n)
+		b.setNetworkMapLocked()
+	}
+}
+
+// dormantClient is what a server keeps of a client set aside by
+// sweepIdleClients, to take it back with onMeow.
+type dormantClient struct {
+	disco key.DiscoPublic
+	inst  meowInstanceID // from its last meow, so taking it back isn't mistaken for a restart
+}
+
+// takeDormant reports whether k is a client set aside by
+// sweepIdleClients and, if so, removes it from the set and returns
+// what was kept of it.
+func (b *locoBackend) takeDormant(k key.NodePublic) (_ dormantClient, ok bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d, ok := b.dormant[k]
+	if ok {
+		delete(b.dormant, k)
+	}
+	return d, ok
 }
 
 func (b *locoBackend) Status() *ipnstate.Status {
