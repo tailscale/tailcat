@@ -2141,3 +2141,122 @@ func TestPeerKey(t *testing.T) {
 		}
 	}
 }
+
+// clientStatesForTest reports whether the server has k as a connected
+// client and whether it has k set aside as idle.
+func (s *Server) clientStatesForTest(k key.NodePublic) (connected, dormant bool) {
+	s.lb.mu.Lock()
+	defer s.lb.mu.Unlock()
+	_, connected = s.lb.clients[k]
+	_, dormant = s.lb.dormant[k]
+	return connected, dormant
+}
+
+// TestIdleClientsSetAside checks that the server sets aside clients
+// with no connections, that it takes one back when it dials again
+// (without a new meow, which a client sends only once), unless
+// AllowClient now rejects it, and that a client with an open but
+// quiet connection is left alone.
+func TestIdleClientsSetAside(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, testIdleClientsSetAside)
+}
+
+func testIdleClientsSetAside(t *testing.T) {
+	mn := newMemNetForTest(t)
+	s := mn.newServer(t, "server")
+	var allow KeySet
+	s.AllowClient = allow.Contains
+	s.OnTCP = func(port uint16) func(net.Conn) {
+		switch port {
+		case 80:
+			return func(c net.Conn) {
+				io.WriteString(c, "hello\n")
+				c.Close()
+			}
+		case 81:
+			return func(c net.Conn) {
+				io.Copy(io.Discard, c) // hold the connection open, quietly
+				c.Close()
+			}
+		}
+		return nil
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+
+	newClient := func(name string) *Client {
+		c := mn.newClient(t, s, key.NewNode(), name)
+		allow.Add(c.PublicKey())
+		return c
+	}
+	back := newClient("back")
+	revoked := newClient("revoked")
+	busy := newClient("busy")
+
+	hello := func(c *Client, timeout time.Duration) error {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		conn, err := c.DialTCPPort(ctx, 80)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		conn.SetReadDeadline(time.Now().Add(timeout))
+		if got, err := io.ReadAll(conn); string(got) != "hello\n" {
+			return fmt.Errorf("read %q, %v; want hello", got, err)
+		}
+		return nil
+	}
+	for _, c := range []*Client{back, revoked} {
+		PingForTest(t, s, c)
+		if err := hello(c, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	PingForTest(t, s, busy)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	held, err := busy.DialTCPPort(ctx, 81)
+	if err != nil {
+		t.Fatalf("busy client DialTCPPort = %v", err)
+	}
+	defer held.Close()
+
+	// The sweep runs every quarter of clientIdleTimeout, so idle clients
+	// are set aside within 1.25 timeouts. Wait twice that, in fake time.
+	time.Sleep(2 * clientIdleTimeout)
+	synctest.Wait()
+	for _, c := range []*Client{back, revoked} {
+		if connected, dormant := s.clientStatesForTest(c.PublicKey()); connected || !dormant {
+			t.Fatalf("idle client: connected=%v, dormant=%v; want set aside", connected, dormant)
+		}
+	}
+	if connected, dormant := s.clientStatesForTest(busy.PublicKey()); !connected || dormant {
+		t.Errorf("client with an open connection: connected=%v, dormant=%v; want connected", connected, dormant)
+	}
+
+	// A set-aside client that dials again is taken back. Its first
+	// packet is dropped, so this takes a WireGuard retransmit.
+	if err := hello(back, 10*time.Second); err != nil {
+		t.Fatalf("set-aside client dialing again: %v", err)
+	}
+	if connected, _ := s.clientStatesForTest(back.PublicKey()); !connected {
+		t.Error("client that dialed again isn't connected")
+	}
+
+	// Unless AllowClient no longer admits it.
+	allow.Remove(revoked.PublicKey())
+	if err := hello(revoked, 10*time.Second); err == nil {
+		t.Fatal("revoked client dialed the server after being set aside")
+	}
+	if connected, dormant := s.clientStatesForTest(revoked.PublicKey()); connected || dormant {
+		t.Errorf("revoked client: connected=%v, dormant=%v; want neither", connected, dormant)
+	}
+
+	// The busy client's connection still works.
+	if _, err := io.WriteString(held, "still here\n"); err != nil {
+		t.Errorf("writing to the busy client's connection: %v", err)
+	}
+}
