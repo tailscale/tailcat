@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2259,4 +2260,75 @@ func testIdleClientsSetAside(t *testing.T) {
 	if _, err := io.WriteString(held, "still here\n"); err != nil {
 		t.Errorf("writing to the busy client's connection: %v", err)
 	}
+}
+
+// TestCallMeMaybeOnlyToMeowingClient checks that when a client meows,
+// the server sends its endpoints in a CallMeMaybe to that client only,
+// not to every client it knows (which cost a busy server a DERP packet
+// per known client for every new connection), including when a known
+// client restarts. When the server's endpoints change, it still tells
+// every client.
+func TestCallMeMaybeOnlyToMeowingClient(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, testCallMeMaybeOnlyToMeowingClient)
+}
+
+func testCallMeMaybeOnlyToMeowingClient(t *testing.T) {
+	mn := newMemNetForTest(t)
+	s := mn.newServer(t, "server")
+	var mu sync.Mutex
+	sent := map[key.NodePublic]int{} // CallMeMaybes sent, by peer
+	s.testHookCallMeMaybe = func(peer key.NodePublic) {
+		mu.Lock()
+		defer mu.Unlock()
+		sent[peer]++
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+	// Let the server settle on its endpoints before any client meows,
+	// so that no endpoint change broadcasts to every client mid-test.
+	time.Sleep(time.Minute)
+
+	// takeSent waits for the bubble to go idle and returns, and resets,
+	// the CallMeMaybes sent so far.
+	takeSent := func() map[key.NodePublic]int {
+		synctest.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		m := maps.Clone(sent)
+		clear(sent)
+		return m
+	}
+	check := func(what string, want map[key.NodePublic]int) {
+		t.Helper()
+		if got := takeSent(); !maps.Equal(got, want) {
+			t.Errorf("after %s, CallMeMaybes sent = %v; want %v", what, got, want)
+		}
+	}
+	if got := takeSent(); len(got) != 0 {
+		t.Fatalf("CallMeMaybes sent before any client = %v", got)
+	}
+
+	var keys []key.NodePrivate
+	for i := range 3 {
+		k := key.NewNode()
+		keys = append(keys, k)
+		name := fmt.Sprintf("client%d", i)
+		PingForTest(t, s, mn.newClient(t, s, k, name))
+		check(name+"'s meow", map[key.NodePublic]int{k.Public(): 1})
+	}
+
+	// A new process for a known key, as when a client with a saved key
+	// restarts, needs our endpoints too, but the others don't.
+	PingForTest(t, s, mn.newClient(t, s, keys[0], "client0-restarted"))
+	check("client0's restart", map[key.NodePublic]int{keys[0].Public(): 1})
+
+	// When the server's endpoints change, every client hears about it.
+	s.lb.advertiseEndpoints(key.NodePublic{})
+	all := map[key.NodePublic]int{}
+	for _, k := range keys {
+		all[k.Public()] = 1
+	}
+	check("an endpoint change", all)
 }

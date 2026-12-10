@@ -378,6 +378,10 @@ type locoBackend struct {
 	isServer       bool
 	testNet        *testNetwork // or nil to use the OS network
 
+	// testHookCallMeMaybe, if non-nil, is called with the peer of each
+	// CallMeMaybe that advertiseEndpoints sends. Set before Start.
+	testHookCallMeMaybe func(peer key.NodePublic)
+
 	// discoPublic returns the node's disco public key, memoized to
 	// avoid redoing the curve25519 derivation for every client that
 	// joins.
@@ -533,6 +537,8 @@ type Server struct {
 	lb *locoBackend // non-nil once Start has been called
 
 	testNet *testNetwork // or nil to use the OS network; set by tests before Start
+
+	testHookCallMeMaybe func(peer key.NodePublic) // or nil; set by tests before Start
 
 	// startMu serializes Start and the implicit start in Listen.
 	startMu sync.Mutex
@@ -719,6 +725,7 @@ func (s *Server) startLocked(ctx context.Context) error {
 	mak.Set(&lb.dm.Regions, reg.RegionID, reg)
 	lb.allowClient = s.AllowClient
 	lb.testNet = s.testNet
+	lb.testHookCallMeMaybe = s.testHookCallMeMaybe
 
 	sys := &lb.sys
 	bus := eventbus.New()
@@ -1683,18 +1690,19 @@ func (b *locoBackend) onEngineStatus(st *wgengine.Status, err error) {
 	}
 	b.mu.Unlock()
 	if changed && len(eps) > 0 {
-		go b.advertiseEndpoints()
+		go b.advertiseEndpoints(key.NodePublic{})
 	}
 }
 
-// advertiseEndpoints sends our current UDP endpoints to every known
-// peer in a disco CallMeMaybe message over DERP, the same message the
-// control plane flow uses in regular Tailscale. The peer's magicsock
-// reacts by disco-pinging those endpoints, which both teaches it a
-// direct path to us and teaches us its address from the pings we
-// receive back. It's called whenever our endpoints change and when a
-// peer first completes the meow handshake, and is idempotent.
-func (b *locoBackend) advertiseEndpoints() {
+// advertiseEndpoints sends our current UDP endpoints to peer only, or
+// to every known peer if only is zero, in a disco CallMeMaybe message
+// over DERP, the same message the control plane flow uses in regular
+// Tailscale. The peer's magicsock reacts by disco-pinging those
+// endpoints, which both teaches it a direct path to us and teaches us
+// its address from the pings we receive back. It's called for all
+// peers whenever our endpoints change and for one peer when it first
+// completes the meow handshake, and is idempotent.
+func (b *locoBackend) advertiseEndpoints(only key.NodePublic) {
 	if runtime.GOOS == "js" {
 		// In browsers this does nothing: js/wasm has no UDP, so
 		// peers disco-pinging whatever endpoints magicsock reports
@@ -1718,6 +1726,9 @@ func (b *locoBackend) advertiseEndpoints() {
 	mc := b.sys.MagicSock.Get()
 	regionID := b.derpRegionID()
 	for _, p := range peers {
+		if !only.IsZero() && p.Key() != only {
+			continue
+		}
 		// Frame and seal the message the same way magicsock's
 		// sendDiscoMessage does, so the peer's stock magicsock
 		// processes it natively.
@@ -1727,6 +1738,8 @@ func (b *locoBackend) advertiseEndpoints() {
 		pkt = append(pkt, discoPriv.Shared(p.DiscoKey()).Seal(payload)...)
 		if _, err := mc.SendDERPPacketTo(p.Key(), regionID, pkt); err != nil {
 			b.logf("advertiseEndpoints to %v: %v", p.Key().ShortString(), err)
+		} else if b.testHookCallMeMaybe != nil {
+			b.testHookCallMeMaybe(p.Key())
 		}
 	}
 }
@@ -1864,7 +1877,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 			b.logf("client %v restarted; resetting its path", src.ShortString())
 			b.clientInstance[src] = inst
 			b.resetClientPathLocked(src)
-			go b.advertiseEndpoints()
+			go b.advertiseEndpoints(src)
 		}
 		return true
 	}
@@ -1920,8 +1933,9 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 	// SetPeerConfigFunc when the client's handshake arrives.
 
 	// Tell the new client our UDP endpoints so both sides can attempt
-	// a direct path. Async because advertiseEndpoints takes b.mu.
-	go b.advertiseEndpoints()
+	// a direct path. Only the new client needs them; the others
+	// already have them. Async because advertiseEndpoints takes b.mu.
+	go b.advertiseEndpoints(src)
 	return true
 }
 
@@ -2342,7 +2356,7 @@ func (c *Client) initLocked() error {
 		close(meowWait)
 		// The server just learned who we are; tell it our UDP
 		// endpoints so both sides can attempt a direct path.
-		lb.advertiseEndpoints()
+		lb.advertiseEndpoints(key.NodePublic{})
 	})
 	lb.onDERPRecv = func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) bool {
 		if !IsMeowPacket(pkt) {
