@@ -353,6 +353,20 @@ int32_t tc_server_allow_client(tc_handle server, tc_token cancellation_token,
     char *public_key, char **error);
 
 /**
+ * Remove a text-encoded public node key from server's allowlist before/after
+ * startup, and drop the client with that key if it is connected.
+ *
+ * The token bounds waiting for server configuration access. Like
+ * tc_server_allow_client, this restricts registration to allowed keys, so on a
+ * server whose list was empty only keys allowed afterwards may register. The
+ * server stops routing a dropped client's traffic but does not reset its
+ * connections, which stall until they time out. Removing a key that is not
+ * listed is not an error.
+ */
+int32_t tc_server_disallow_client(tc_handle server, tc_token cancellation_token,
+    char *public_key, char **error);
+
+/**
  * Wait for a client's/server's TCP stack to finish shutdown traffic.
  *
  * Call after closing its connections or reaching EOF, BEFORE closing the peer

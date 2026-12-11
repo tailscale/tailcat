@@ -195,3 +195,57 @@ func TestNewServerRejectsOverflowingUDPIdleTimeout(t *testing.T) {
 		t.Fatalf("NewServer(%s) err = %v, want ErrArgument", cfg, err)
 	}
 }
+
+// TestDisallowClient checks that DisallowClient removes a key from the
+// allowlist and leaves the others, that it restricts admission to the
+// list as AllowClient does, and that it may be repeated and called
+// before the server starts.
+func TestDisallowClient(t *testing.T) {
+	k1, k2 := key.NewNode().Public(), key.NewNode().Public()
+	admits := func(h Handle, k key.NodePublic) bool {
+		t.Helper()
+		var ok bool
+		if err := use[*server](h, NoCancel, func(ctx context.Context, e *entry, s *server) error {
+			ok = s.server.AllowClient(k)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+
+	listed, err := NewServer(fmt.Sprintf(`{"allowed_clients":[%q,%q]}`, k1.String(), k2.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Close(listed)
+	for range 2 {
+		if err := DisallowClient(listed, NoCancel, k1.String()); err != nil {
+			t.Fatalf("disallow: %v", err)
+		}
+	}
+	if admits(listed, k1) || !admits(listed, k2) {
+		t.Errorf("after removing k1: admits k1, k2 = %v, %v; want false, true", admits(listed, k1), admits(listed, k2))
+	}
+	if err := AllowClient(listed, NoCancel, k1.String()); err != nil {
+		t.Fatal(err)
+	}
+	if !admits(listed, k1) {
+		t.Errorf("k1 not admitted after being added back")
+	}
+	if err := DisallowClient(listed, NoCancel, "not a key"); ErrorCode(err) != InvalidArgument {
+		t.Errorf("disallow of a malformed key: %v", err)
+	}
+
+	open, err := NewServer(`{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer Close(open)
+	if err := DisallowClient(open, NoCancel, k1.String()); err != nil {
+		t.Fatal(err)
+	}
+	if admits(open, k1) || admits(open, k2) {
+		t.Errorf("empty allowlist after removing k1: admits k1, k2 = %v, %v; want false, false", admits(open, k1), admits(open, k2))
+	}
+}
