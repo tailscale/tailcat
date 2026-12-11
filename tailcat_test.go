@@ -557,6 +557,96 @@ func TestAllowClient(t *testing.T) {
 	}
 }
 
+// TestDisconnectClientDuringAllowClient checks that a client is not
+// admitted on an AllowClient answer given before DisconnectClient ran:
+// a caller that revokes a key while that key's admission is in flight
+// must not end up with the client connected.
+func TestDisconnectClientDuringAllowClient(t *testing.T) {
+	t.Parallel()
+
+	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
+	reg := dm.Regions[1]
+	if reg == nil {
+		t.Fatal("no region 1 in derpmap")
+	}
+
+	var allow KeySet
+	var calls atomic.Int32
+	asked, release := make(chan struct{}), make(chan struct{})
+	var meows atomic.Int32
+	serverLogf := mkLogger(t, "server")
+	s := &Server{Key: key.NewNode(), Region: reg}
+	s.Logf = func(format string, args ...any) {
+		if strings.HasPrefix(format, "got meow from") {
+			meows.Add(1)
+		}
+		serverLogf(format, args...)
+	}
+	s.AllowClient = func(k key.NodePublic) bool {
+		ok := allow.Contains(k)
+		if calls.Add(1) == 1 {
+			close(asked)
+		}
+		// Hold the first answer, which admits the client, until
+		// the test has revoked it.
+		<-release
+		return ok
+	}
+	t.Cleanup(func() { s.Close() })
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+
+	c := &Client{Server: s.TailcatAddr(), Key: key.NewNode(), Logf: mkLogger(t, "client")}
+	t.Cleanup(func() { c.Close() })
+	allow.Add(c.PublicKey())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	go c.Ping(ctx)
+
+	select {
+	case <-asked:
+	case <-ctx.Done():
+		t.Fatal("AllowClient was never asked about the client")
+	}
+	allow.Remove(c.PublicKey())
+	if s.DisconnectClient(c.PublicKey()) {
+		t.Fatal("DisconnectClient reported a client that was not yet admitted as connected")
+	}
+
+	// The client retries its meow once a second. Keep the hook
+	// waiting until a retry has arrived, which must neither start a
+	// second admission nor undo the disconnect.
+	for n := meows.Load(); meows.Load() == n; {
+		if ctx.Err() != nil {
+			t.Fatal("client did not retry its meow")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // let a wrongly started second call reach the hook
+	asks := calls.Load()
+	if asks != 1 {
+		t.Fatalf("AllowClient called %d times while the first call was pending; want 1", asks)
+	}
+	close(release)
+
+	// Another question to the hook means the held meow was dropped;
+	// if it was admitted instead, the client shows up as a peer and
+	// the hook is not asked again.
+	for calls.Load() == asks {
+		if _, ok := s.Status().Peer[c.PublicKey()]; ok {
+			t.Fatal("client admitted on an answer that predates DisconnectClient")
+		}
+		if ctx.Err() != nil {
+			t.Fatal("AllowClient was not asked again about the client")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := s.Status().Peer[c.PublicKey()]; ok {
+		t.Fatal("client is a peer after being revoked")
+	}
+}
+
 // TestDisconnectClient checks that dropping a connected client
 // removes it from the server and stops its traffic, while leaving
 // other clients untouched.

@@ -391,7 +391,7 @@ type locoBackend struct {
 	mu           sync.Mutex
 	clients      map[key.NodePublic]*tailcfg.Node // for the server
 	nextClientID tailcfg.NodeID                   // for the server; never reused after a removal
-	pendingAllow map[key.NodePublic]bool          // client keys with an allowClient call in flight
+	pendingAllow map[key.NodePublic]bool          // client keys with an allowClient call in flight; false if disconnected meanwhile
 	nm           *netmap.NetworkMap
 	eps          []netip.AddrPort // our current local UDP endpoints, sorted
 	closeOnce    sync.Once
@@ -1843,7 +1843,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 		return true
 	}
 	if b.allowClient != nil {
-		if b.pendingAllow[src] {
+		if _, ok := b.pendingAllow[src]; ok {
 			// An earlier meow from src is still waiting on the
 			// hook. Drop this one; src retries once a second.
 			return false
@@ -1855,9 +1855,17 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 		b.mu.Unlock()
 		allowed := b.allowClient(src)
 		b.mu.Lock()
+		disconnected := !b.pendingAllow[src]
 		delete(b.pendingAllow, src)
 		if !allowed {
 			b.logf("ignoring meow from %v: rejected by AllowClient", src.String())
+			return false
+		}
+		if disconnected {
+			// DisconnectClient ran while the hook was deciding, so
+			// its answer may predate the caller's revocation. Drop
+			// this meow; src retries and the hook is asked again.
+			b.logf("ignoring meow from %v: disconnected while AllowClient was pending", src.String())
 			return false
 		}
 	}
@@ -1929,6 +1937,12 @@ func (b *locoBackend) setNetworkMapLocked() {
 // it from the network map so magicsock and netstack no longer know
 // it. It reports whether k was connected. b.mu must be held.
 func (b *locoBackend) removeClientLocked(k key.NodePublic) bool {
+	if _, ok := b.pendingAllow[k]; ok {
+		// k is being admitted right now. Tell onMeow not to add it
+		// on the strength of an answer the hook gave before this
+		// call.
+		b.pendingAllow[k] = false
+	}
 	if _, ok := b.clients[k]; !ok {
 		return false
 	}
