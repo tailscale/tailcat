@@ -49,7 +49,8 @@ type client struct {
 
 // allowed and restricted back the server's AllowClient hook. The C API
 // keeps the old allowlist semantics: an empty list admits any client,
-// and the first key added restricts admission to the listed keys.
+// and the first key added or removed restricts admission to the listed
+// keys.
 type server struct {
 	server     *tailcat.Server
 	gate       gate
@@ -66,6 +67,16 @@ func (s *server) allowClient(k key.NodePublic) bool {
 func (s *server) allow(k key.NodePublic) {
 	s.allowed.Add(k)
 	s.restricted.Store(true)
+}
+
+// disallow removes k from the allowlist, restricts admission to the
+// list, and drops k's client if it is connected. The removal comes
+// first, as [tailcat.Server.DisconnectClient] asks, so that the client
+// is not admitted again when it retries.
+func (s *server) disallow(k key.NodePublic) {
+	s.allowed.Remove(k)
+	s.restricted.Store(true)
+	s.server.DisconnectClient(k)
 }
 
 type listener struct {
@@ -546,6 +557,17 @@ func AllowClient(id, token Handle, text string) error {
 	}
 	return use[*server](id, token, func(ctx context.Context, e *entry, s *server) error {
 		s.allow(pub)
+		return nil
+	})
+}
+
+func DisallowClient(id, token Handle, text string) error {
+	var pub key.NodePublic
+	if err := pub.UnmarshalText([]byte(text)); err != nil || pub.IsZero() {
+		return ErrArgument
+	}
+	return use[*server](id, token, func(ctx context.Context, e *entry, s *server) error {
+		s.disallow(pub)
 		return nil
 	})
 }
