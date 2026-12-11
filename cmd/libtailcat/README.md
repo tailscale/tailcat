@@ -124,6 +124,12 @@ are generic so that error text never echoes secrets.
 Use `TC_TCP` or `TC_UDP` and a numerical port; listen port zero chooses a free port.
 `tc_client_dial` connects directly to a service port on the configured peer.
 
+`tc_server_allow_client` adds a public node key to the server's allowlist and
+`tc_server_disallow_client` removes one, dropping that client if it is
+connected. Both work before and after startup, and either one restricts the
+server to the listed keys. A dropped client's connections stall rather than
+reset.
+
 `tc_info` returns JSON specific to the handle: client public key, server address
 and public key, listener local address, or connection local/remote addresses.
 Server info requires startup. Endpoint strings are in host:port form (IPv6 hosts
