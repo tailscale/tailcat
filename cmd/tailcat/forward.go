@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/peterbourgon/ff/v4"
 	"github.com/tailscale/tailcat"
@@ -77,6 +78,8 @@ func runForward(ctx context.Context, logf logger.Logf, bind string, args []strin
 	}
 
 	cl := newClient(logf, tailcatAddrArg(args[0]), clientKey())
+	// Re-register after server restarts even when forward is idle.
+	cl.ReannounceInterval = 30 * time.Second
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
