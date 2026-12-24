@@ -4,15 +4,23 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/tailscale/tailcat"
+	"tailscale.com/tstest/integration"
+	"tailscale.com/types/key"
+	"tailscale.com/types/logger"
 )
 
 func TestParseForwardSpec(t *testing.T) {
@@ -172,4 +180,148 @@ func TestForwardToExitNodeTarget(t *testing.T) {
 	if string(got) != payload {
 		t.Errorf("got %q; want %q", got, payload)
 	}
+}
+
+func TestForwardCancelsDialOnCallerDisconnect(t *testing.T) {
+	dm := integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1")
+	reg := dm.Regions[1]
+	if reg == nil {
+		t.Fatal("no region 1 in derpmap")
+	}
+
+	dialing := make(chan struct{}, 1)
+	s := &tailcat.Server{
+		Logf:   logger.Discard,
+		Region: reg,
+		AllowClient: func(key.NodePublic) bool {
+			select {
+			case dialing <- struct{}{}:
+			default:
+			}
+			return false
+		},
+	}
+	t.Cleanup(func() { s.Close() })
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+
+	cl := &tailcat.Client{Server: s.TailcatAddr(), Logf: logger.Discard}
+	t.Cleanup(func() { cl.Close() })
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var listenersWG, connectionsWG sync.WaitGroup
+	var active sync.Map
+	listenersWG.Add(1)
+	go forwardListener(ctx, logger.Discard, cl, ln, forwardSpec{port: 80}, &listenersWG, &connectionsWG, &active)
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-dialing:
+	case <-time.After(10 * time.Second):
+		conn.Close()
+		t.Fatal("client never started dialing server")
+	}
+
+	conn.Close()
+	ln.Close()
+	listenersWG.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		connectionsWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("dial continued after local caller disconnected")
+	}
+}
+
+func tcpPair(t *testing.T) (client, accepted *net.TCPConn) {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c, err := net.DialTCP("tcp", nil, ln.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := ln.AcceptTCP()
+	if err != nil {
+		c.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c.Close()
+		a.Close()
+	})
+	return c, a
+}
+
+func TestWatchCallerPreservesEarlyDataAndHalfClose(t *testing.T) {
+	t.Run("early_bytes_and_close_write", func(t *testing.T) {
+		client, accepted := tcpPair(t)
+		c := watchCaller(accepted, func() { t.Error("called onGone for active caller") })
+		if _, err := io.WriteString(client, "early"); err != nil {
+			t.Fatal(err)
+		}
+		<-c.done
+		local, gone := c.stop()
+		if gone {
+			t.Fatal("stop reported gone for active caller")
+		}
+		if _, err := io.WriteString(client, "-later"); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(local)
+		if err != nil || string(got) != "early-later" {
+			t.Fatalf("read %q, %v; want %q", got, err, "early-later")
+		}
+		if err := local.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("client read after CloseWrite = %v; want io.EOF", err)
+		}
+	})
+
+	t.Run("half_closed_single_byte", func(t *testing.T) {
+		client, accepted := tcpPair(t)
+		c := watchCaller(accepted, func() { t.Error("called onGone for half-closed caller") })
+		if _, err := io.WriteString(client, "x"); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		<-c.done
+		local, gone := c.stop()
+		if gone {
+			t.Fatal("stop reported gone for half-closed caller")
+		}
+		got, err := io.ReadAll(local)
+		if err != nil || string(got) != "x" {
+			t.Fatalf("read %q, %v; want %q", got, err, "x")
+		}
+	})
 }
