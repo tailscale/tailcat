@@ -47,4 +47,4 @@
         };
       });
 }
-# nix-direnv cache busting line: sha256-nBlzTHRGKtQqr+MeQtu1az4QbaJZ1RqxWyOYHukm65g=
+# nix-direnv cache busting line: sha256-gZBXEvF0NajP0b6xjDrnISC/N55dGhBdWdW7s1E9LmA=

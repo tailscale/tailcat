@@ -6,6 +6,12 @@
 // alongside a local websocket-capable DERP server, and drive a real
 // headless Chrome via chromedp, exchanging files in both directions
 // with the Go tailcat library.
+//
+// They run on the host, so they're excluded from the js/wasm test
+// binary, where tailscale.com/tstest/integration doesn't build.
+
+//go:build !js
+
 package main
 
 import (
