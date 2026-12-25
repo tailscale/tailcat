@@ -2141,3 +2141,243 @@ func TestPeerKey(t *testing.T) {
 		}
 	}
 }
+
+// Reuse both keys to keep the server address and PSK across restarts.
+func newRestartableTestServer(t *testing.T, dm *tailcfg.DERPMap, priv key.NodePrivate, psk PresharedKey, logf logger.Logf) *Server {
+	t.Helper()
+	reg := dm.Regions[1]
+	if reg == nil {
+		t.Fatal("no region 1 in derpmap")
+	}
+	s := &Server{Key: priv, PresharedKey: psk, Logf: logf, Region: reg}
+	s.OnTCP = func(port uint16) func(net.Conn) {
+		if port != 80 {
+			return nil
+		}
+		return func(c net.Conn) {
+			io.WriteString(c, "hello")
+			c.Close()
+		}
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func dialTestServerHello(t *testing.T, c *Client) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := c.DialTCPPort(ctx, 80)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	all, err := io.ReadAll(conn)
+	if err != nil {
+		return err
+	}
+	if string(all) != "hello" {
+		return fmt.Errorf("got %q, want %q", all, "hello")
+	}
+	return nil
+}
+
+func TestClientSurvivesServerRestart(t *testing.T) {
+	t.Parallel()
+
+	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
+	priv := key.NewNode()
+	psk := NewPresharedKey()
+
+	s1 := newRestartableTestServer(t, dm, priv, psk, mkLogger(t, "server"))
+
+	var mu sync.Mutex
+	recoveryRetries := 0
+	clientLogf := func(format string, args ...any) {
+		if strings.Contains(fmt.Sprintf(format, args...), "dial attempt") {
+			mu.Lock()
+			recoveryRetries++
+			mu.Unlock()
+		}
+		mkLogger(t, "client")(format, args...)
+	}
+
+	c := &Client{
+		Server:             s1.TailcatAddr(),
+		Logf:               clientLogf,
+		ReannounceInterval: 200 * time.Millisecond,
+	}
+	t.Cleanup(func() { c.Close() })
+	c.dialTimeout = 2 * time.Second
+
+	PingForTest(t, s1, c)
+	if err := dialTestServerHello(t, c); err != nil {
+		t.Fatalf("dial before restart: %v", err)
+	}
+
+	s1.Close()
+	s2 := newRestartableTestServer(t, dm, priv, psk, mkLogger(t, "server"))
+
+	// Wait for background registration before dialing.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		s2.lb.mu.Lock()
+		_, registered := s2.lb.clients[c.PublicKey()]
+		s2.lb.mu.Unlock()
+		if registered {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("re-announce loop never registered the client with the restarted server")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Wait out WireGuard's 5s handshake rate limit before dialing.
+	time.Sleep(6 * time.Second)
+
+	mu.Lock()
+	retriesBefore := recoveryRetries
+	mu.Unlock()
+	if err := dialTestServerHello(t, c); err != nil {
+		t.Fatalf("dial after restart: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := recoveryRetries - retriesBefore; got != 0 {
+		t.Fatalf("post-restart dial needed %d recovery retries; the re-announce loop should have healed the tunnel on its own", got)
+	}
+}
+
+func TestDialRecoversFromServerRestart(t *testing.T) {
+	t.Parallel()
+
+	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
+	priv := key.NewNode()
+	psk := NewPresharedKey()
+
+	s1 := newRestartableTestServer(t, dm, priv, psk, mkLogger(t, "server"))
+
+	c := &Client{Server: s1.TailcatAddr(), Logf: mkLogger(t, "client")}
+	t.Cleanup(func() { c.Close() })
+	// Let the retry sequence outlast WireGuard's 5s handshake rate limit.
+	c.dialTimeout = 2 * time.Second
+
+	PingForTest(t, s1, c)
+	if err := dialTestServerHello(t, c); err != nil {
+		t.Fatalf("dial before restart: %v", err)
+	}
+
+	s1.Close()
+	newRestartableTestServer(t, dm, priv, psk, mkLogger(t, "server"))
+
+	t0 := time.Now()
+	if err := dialTestServerHello(t, c); err != nil {
+		t.Fatalf("dial after restart: %v", err)
+	}
+	if elapsed := time.Since(t0); elapsed < c.dialTimeout {
+		t.Fatalf("dial recovered in %v without a timed-out attempt; the recovery path was not exercised", elapsed)
+	}
+	t.Logf("dial recovered after server restart in %v", time.Since(t0))
+
+	if err := dialTestServerHello(t, c); err != nil {
+		t.Fatalf("second dial after restart: %v", err)
+	}
+}
+
+func TestOnMeowLogsOutsideBackendLock(t *testing.T) {
+	t.Parallel()
+	b := &locoBackend{allowClient: func(key.NodePublic) bool { return false }}
+	logged := false
+	b.logf = func(format string, _ ...any) {
+		if format != "got meow from %v" {
+			return
+		}
+		logged = true
+		if !b.mu.TryLock() {
+			t.Error("got meow logged with the backend lock held")
+			return
+		}
+		b.mu.Unlock()
+	}
+	b.onMeow(key.NewNode().Public(), key.NewDisco().Public(), meowInstanceID{})
+	if !logged {
+		t.Fatal("missing got meow log")
+	}
+}
+
+func TestReannounceQuietOnKnownClient(t *testing.T) {
+	t.Parallel()
+
+	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
+	priv := key.NewNode()
+
+	var mu sync.Mutex
+	meows := 0
+	serverLogf := func(format string, args ...any) {
+		if strings.Contains(fmt.Sprintf(format, args...), "got meow") {
+			mu.Lock()
+			meows++
+			mu.Unlock()
+		}
+	}
+
+	s := newRestartableTestServer(t, dm, priv, NewPresharedKey(), serverLogf)
+
+	c := &Client{
+		Server:             s.TailcatAddr(),
+		Logf:               mkLogger(t, "client"),
+		ReannounceInterval: 100 * time.Millisecond,
+	}
+	t.Cleanup(func() { c.Close() })
+
+	PingForTest(t, s, c)
+	time.Sleep(700 * time.Millisecond) // several re-announcements
+
+	mu.Lock()
+	defer mu.Unlock()
+	if meows != 1 {
+		t.Fatalf("server logged 'got meow' %d times across re-announcements; want 1", meows)
+	}
+}
+
+func TestClientCloseRacesStartup(t *testing.T) {
+	t.Parallel()
+
+	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
+	priv := key.NewNode()
+	s := newRestartableTestServer(t, dm, priv, NewPresharedKey(), mkLogger(t, "server"))
+
+	for i := 0; i < 10; i++ {
+		c := &Client{
+			Server:             s.TailcatAddr(),
+			Logf:               mkLogger(t, fmt.Sprintf("client%d", i)),
+			ReannounceInterval: 50 * time.Millisecond,
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			c.Ping(context.Background())
+		}()
+		go func() {
+			defer wg.Done()
+			c.Close()
+		}()
+		wg.Wait()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := c.Ping(ctx)
+		cancel()
+		if !errors.Is(err, errClientClosed) {
+			t.Fatalf("iteration %d: Ping after Close = %v; want errClientClosed", i, err)
+		}
+	}
+}
