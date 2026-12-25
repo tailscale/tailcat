@@ -360,3 +360,85 @@ func TestE2ECloseServerRetiresTree(t *testing.T) {
 		t.Fatal("read from dead peer succeeded")
 	}
 }
+
+// TestE2EDisallowClient checks that disallowing a connected client
+// drops it, that its key is then refused when it connects again, that
+// another client is unaffected, and that the key is admitted once it
+// is allowed again.
+func TestE2EDisallowClient(t *testing.T) {
+	x := newE2E(t)
+	text, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var k struct {
+		Private string `json:"private_key"`
+		Public  string `json:"public_key"`
+	}
+	if err := json.Unmarshal([]byte(text), &k); err != nil {
+		t.Fatal(err)
+	}
+	address := x.info(x.server)["address"]
+	newClient := func() Handle {
+		t.Helper()
+		c, err := NewClient(fmt.Sprintf(`{"address":%q,"key":%q,"derp_map_url":"none"}`, address, k.Private))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { Close(c) })
+		return c
+	}
+	ln, err := Listen(x.server, x.token(), 0, TCP)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := x.port(ln)
+	dial := func(c Handle, within time.Duration) error {
+		t.Helper()
+		conn, err := Dial(c, testToken(t, within), port, TCP)
+		if err == nil {
+			Close(conn)
+		}
+		return err
+	}
+
+	for _, pub := range []string{x.info(x.client)["public_key"].(string), k.Public} {
+		if err := AllowClient(x.server, x.token(), pub); err != nil {
+			t.Fatalf("allow: %v", err)
+		}
+	}
+	revoked := newClient()
+	if err := dial(revoked, 30*time.Second); err != nil {
+		t.Fatalf("dial while allowed: %v", err)
+	}
+	if err := dial(x.client, 30*time.Second); err != nil {
+		t.Fatalf("other client's dial: %v", err)
+	}
+
+	for range 2 {
+		if err := DisallowClient(x.server, x.token(), k.Public); err != nil {
+			t.Fatalf("disallow: %v", err)
+		}
+	}
+	if err := dial(revoked, 3*time.Second); err == nil {
+		t.Fatal("connected client dialed the server after being disallowed")
+	}
+	// Only one client at a time uses the key: two live ones would
+	// contend for the server's path to it.
+	Close(revoked)
+	again := newClient()
+	if err := dial(again, 3*time.Second); err == nil {
+		t.Fatal("fresh client with the disallowed key dialed the server")
+	}
+	Close(again)
+	if err := dial(x.client, 30*time.Second); err != nil {
+		t.Fatalf("other client's dial after the removal: %v", err)
+	}
+
+	if err := AllowClient(x.server, x.token(), k.Public); err != nil {
+		t.Fatalf("allow again: %v", err)
+	}
+	if err := dial(newClient(), 30*time.Second); err != nil {
+		t.Fatalf("dial once allowed again: %v", err)
+	}
+}
