@@ -659,6 +659,92 @@ func TestDisconnectClient(t *testing.T) {
 	}
 }
 
+// TestDisconnectClientDuringAllowClient checks that a client revoked
+// while its AllowClient call is in flight isn't admitted on that call's
+// answer, whether the client is new or was set aside as idle, and that
+// it can still connect if allowed again.
+func TestDisconnectClientDuringAllowClient(t *testing.T) {
+	t.Parallel()
+	for _, setAside := range []bool{false, true} {
+		t.Run(fmt.Sprintf("setAside=%v", setAside), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				testDisconnectClientDuringAllowClient(t, setAside)
+			})
+		})
+	}
+}
+
+func testDisconnectClientDuringAllowClient(t *testing.T, setAside bool) {
+	mn := newMemNetForTest(t)
+	s := mn.newServer(t, "server")
+	var allow KeySet
+	var block atomic.Bool // whether AllowClient holds its answer until release
+	var calls atomic.Int32
+	release := make(chan struct{})
+	s.AllowClient = func(k key.NodePublic) bool {
+		calls.Add(1)
+		ok := allow.Contains(k)
+		if block.Load() {
+			<-release
+		}
+		return ok
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+
+	nodeKey := key.NewNode()
+	pub := nodeKey.Public()
+	allow.Add(pub)
+
+	if setAside {
+		PingForTest(t, s, mn.newClient(t, s, nodeKey, "old"))
+		time.Sleep(2 * clientIdleTimeout)
+		synctest.Wait()
+		if connected, dormant := s.clientStatesForTest(pub); connected || !dormant {
+			t.Fatalf("idle client: connected=%v, dormant=%v; want set aside", connected, dormant)
+		}
+	}
+
+	calls.Store(0)
+	block.Store(true)
+	c := mn.newClient(t, s, nodeKey, "client")
+	ctx, cancel := context.WithCancel(context.Background())
+	pingDone := make(chan struct{})
+	go func() {
+		defer close(pingDone)
+		c.Ping(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-pingDone
+	}()
+
+	// Revoke the key while the hook is holding its answer, which is yes.
+	// The client keeps meowing once a second, before and after.
+	time.Sleep(5 * time.Second)
+	allow.Remove(pub)
+	if got := s.DisconnectClient(pub); got != setAside {
+		t.Errorf("DisconnectClient = %v; want %v", got, setAside)
+	}
+	time.Sleep(5 * time.Second)
+	if n := calls.Load(); n != 1 {
+		t.Errorf("AllowClient called %d times while its first call was pending; want 1", n)
+	}
+
+	block.Store(false)
+	close(release)
+	synctest.Wait()
+	if connected, dormant := s.clientStatesForTest(pub); connected || dormant {
+		t.Errorf("revoked client: connected=%v, dormant=%v; want neither", connected, dormant)
+	}
+
+	// The disconnect applies only to the pending call.
+	allow.Add(pub)
+	PingForTest(t, s, c)
+}
+
 // TestClientRestartSameKey checks that when a client process restarts
 // with the same node key, the server stops using the old process's
 // direct UDP path as soon as the new process's meow arrives. The server
