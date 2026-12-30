@@ -402,7 +402,7 @@ type locoBackend struct {
 	clientByAddr map[netip.Addr]key.NodePublic    // for the server; index of clients by tailcat address
 	dormant      map[key.NodePublic]dormantClient // for the server; idle clients set aside by sweepIdleClients
 	nextClientID tailcfg.NodeID                   // for the server; never reused after a removal
-	pendingAllow map[key.NodePublic]bool          // client keys with an allowClient call in flight
+	pendingAllow map[key.NodePublic]bool          // client keys with an allowClient call in flight; false if disconnected since it began
 	nm           *netmap.NetworkMap
 	eps          []netip.AddrPort // our current local UDP endpoints, sorted
 	closeOnce    sync.Once
@@ -1882,7 +1882,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 		return true
 	}
 	if b.allowClient != nil {
-		if b.pendingAllow[src] {
+		if _, ok := b.pendingAllow[src]; ok {
 			// An earlier meow from src is still waiting on the
 			// hook. Drop this one; src retries once a second.
 			return false
@@ -1894,9 +1894,16 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic, inst 
 		b.mu.Unlock()
 		allowed := b.allowClient(src)
 		b.mu.Lock()
+		current := b.pendingAllow[src]
 		delete(b.pendingAllow, src)
 		if !allowed {
 			b.logf("ignoring meow from %v: rejected by AllowClient", src.String())
+			return false
+		}
+		if !current {
+			// The hook may have answered before the caller revoked
+			// src. Drop this meow; src's next one asks again.
+			b.logf("ignoring meow from %v: disconnected while AllowClient was pending", src.String())
 			return false
 		}
 	}
@@ -1973,8 +1980,12 @@ func (b *locoBackend) setNetworkMapLocked() {
 // removeClientLocked forgets the connected client k, if any, dropping
 // it from the network map so magicsock and netstack no longer know
 // it. It reports whether k was connected, counting a client set aside
-// by sweepIdleClients. b.mu must be held.
+// by sweepIdleClients. If an allowClient call for k is in flight, onMeow
+// won't admit k on its answer. b.mu must be held.
 func (b *locoBackend) removeClientLocked(k key.NodePublic) bool {
+	if _, ok := b.pendingAllow[k]; ok {
+		b.pendingAllow[k] = false
+	}
 	if _, ok := b.dormant[k]; ok {
 		delete(b.dormant, k)
 		return true
