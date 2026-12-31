@@ -4,7 +4,9 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -13,6 +15,10 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/tailscale/tailcat"
+	"tailscale.com/tstest/integration"
+	"tailscale.com/types/logger"
 )
 
 func TestParseForwardSpec(t *testing.T) {
@@ -171,5 +177,67 @@ func TestForwardToExitNodeTarget(t *testing.T) {
 	}
 	if string(got) != payload {
 		t.Errorf("got %q; want %q", got, payload)
+	}
+}
+
+func TestForwardShutdownWithSilentRemote(t *testing.T) {
+	dm := integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1")
+	reg := dm.Regions[1]
+	if reg == nil {
+		t.Fatal("no region 1 in derpmap")
+	}
+
+	silent := make(chan struct{})
+	t.Cleanup(func() { close(silent) })
+
+	s := &tailcat.Server{Logf: logger.Discard, Region: reg}
+	t.Cleanup(func() { s.Close() })
+	s.OnTCP = func(port uint16) func(net.Conn) {
+		if port != 80 {
+			return nil
+		}
+		return func(c net.Conn) {
+			defer c.Close()
+			_, _ = c.Write([]byte("ok"))
+			<-silent
+		}
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+
+	addrStr := string(s.TailcatAddr())
+	if _, err := parseCLI(t, "--key=new", "forward", addrStr, "0:80"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	listenAddr := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- runForward(ctx, logger.Discard, "127.0.0.1", []string{addrStr, "0:80"}, func(ln net.Listener) {
+			listenAddr <- ln.Addr().String()
+		})
+	}()
+
+	conn, err := net.Dial("tcp", <-listenAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(30 * time.Second))
+	if _, err := io.ReadFull(conn, make([]byte, 2)); err != nil {
+		t.Fatalf("read from silent remote: %v", err)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runForward: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("runForward hung waiting on silent remote peer")
 	}
 }

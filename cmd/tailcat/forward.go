@@ -79,11 +79,13 @@ func runForward(ctx context.Context, logf logger.Logf, bind string, args []strin
 	cl := newClient(logf, tailcatAddrArg(args[0]), clientKey())
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(ctx)
 
 	listeners := make([]net.Listener, 0, len(args)-1)
 	var listenersWG, connectionsWG sync.WaitGroup
 	var active sync.Map
 	defer func() {
+		cancel()
 		stop()
 		for _, ln := range listeners {
 			_ = ln.Close()
@@ -154,6 +156,14 @@ func forwardListener(ctx context.Context, logf logger.Logf, cl *tailcat.Client, 
 				if ctx.Err() == nil {
 					logf("dial remote target %s: %v", mapping.remoteTarget(), err)
 				}
+				return
+			}
+			// Track remote too: closing conn alone makes ProxyConns
+			// half-close remote, which blocks if the peer stays silent.
+			active.Store(remote, struct{}{})
+			defer active.Delete(remote)
+			if ctx.Err() != nil {
+				remote.Close()
 				return
 			}
 			tailcat.ProxyConns(conn, remote)
