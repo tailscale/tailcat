@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/peterbourgon/ff/v4"
 	"github.com/tailscale/tailcat"
@@ -143,22 +145,102 @@ func forwardListener(ctx context.Context, logf logger.Logf, cl *tailcat.Client, 
 			defer connectionsWG.Done()
 			defer active.Delete(conn)
 			defer conn.Close()
+			dialCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			caller := watchCaller(conn, cancel)
 			var remote net.Conn
 			var err error
 			if mapping.target.IsValid() {
-				remote, err = cl.DialTCP(ctx, mapping.target)
+				remote, err = cl.DialTCP(dialCtx, mapping.target)
 			} else {
-				remote, err = cl.DialTCPPort(ctx, mapping.port)
+				remote, err = cl.DialTCPPort(dialCtx, mapping.port)
 			}
+			local, gone := caller.stop()
 			if err != nil {
-				if ctx.Err() == nil {
+				if dialCtx.Err() == nil {
 					logf("dial remote target %s: %v", mapping.remoteTarget(), err)
 				}
 				return
 			}
-			tailcat.ProxyConns(conn, remote)
+			if gone {
+				remote.Close()
+				return
+			}
+			tailcat.ProxyConns(local, remote)
 		}()
 	}
+}
+
+// earlyConn watches a local connection while the tunnel dial is in flight
+// by reading at most one byte. Embedding net.Conn alone hides *net.TCPConn
+// methods such as WriteTo so that buffered byte is never bypassed.
+type earlyConn struct {
+	net.Conn
+	done chan struct{}
+	buf  [1]byte
+	n    int
+	err  error
+}
+
+// watchCaller reads up to one byte from conn and calls onGone if the
+// caller closes without sending anything. Once any byte arrives it stops
+// reading, because a following FIN may be a half-close waiting for a reply.
+func watchCaller(conn net.Conn, onGone func()) *earlyConn {
+	c := &earlyConn{Conn: conn, done: make(chan struct{})}
+	go func() {
+		defer close(c.done)
+		c.n, c.err = conn.Read(c.buf[:])
+		if c.left() {
+			onGone()
+		}
+	}()
+	return c
+}
+
+func (c *earlyConn) left() bool {
+	return c.n == 0 && c.err != nil && !errors.Is(c.err, os.ErrDeadlineExceeded)
+}
+
+// stop ends watching conn and reports whether the caller left without
+// sending data. When nothing was buffered, it returns conn unwrapped.
+func (c *earlyConn) stop() (local net.Conn, gone bool) {
+	_ = c.Conn.SetReadDeadline(time.Unix(1, 0))
+	<-c.done
+	_ = c.Conn.SetReadDeadline(time.Time{})
+	if c.left() {
+		return c.Conn, true
+	}
+	if errors.Is(c.err, os.ErrDeadlineExceeded) {
+		c.err = nil
+	}
+	if c.n == 0 && c.err == nil {
+		return c.Conn, false
+	}
+	return c, false
+}
+
+func (c *earlyConn) Read(p []byte) (int, error) {
+	if c.n > 0 {
+		if len(p) == 0 {
+			return 0, nil
+		}
+		p[0] = c.buf[0]
+		c.n = 0
+		return 1, nil
+	}
+	if c.err != nil {
+		err := c.err
+		c.err = nil
+		return 0, err
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *earlyConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
 }
 
 func parseForwardSpec(bind, spec string) (forwardSpec, error) {
