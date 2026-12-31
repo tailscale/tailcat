@@ -15,6 +15,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -147,6 +149,237 @@ func TestSSHLocalTCPForwarding(t *testing.T) {
 			got, err := io.ReadAll(res.Body)
 			if err != nil || string(got) != payload {
 				t.Fatalf("forwarded response = %q, %v; want %q", got, err, payload)
+			}
+		})
+	}
+}
+
+// sshForwardDenyOptions are the SSH servers that must refuse every kind of
+// forwarding, because they don't give the client a shell.
+func sshForwardDenyOptions(t *testing.T) map[string]tailcat.SSHOptions {
+	return map[string]tailcat.SSHOptions{
+		"FilesOnly":     {Files: &tailcat.FileService{Dir: t.TempDir(), Mode: tailcat.FileServeRO}},
+		"ForcedCommand": {Shell: true, Exec: []string{"unused-command"}},
+	}
+}
+
+// echoListener copies back whatever each connection to ln sends, until ln is
+// closed.
+func echoListener(ln net.Listener) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer c.Close()
+			io.Copy(c, c)
+		}()
+	}
+}
+
+// checkEcho sends a payload on c, closes c's write side, and expects the
+// payload back followed by EOF.
+func checkEcho(t *testing.T, c net.Conn) {
+	t.Helper()
+	defer c.Close()
+	timer := time.AfterFunc(10*time.Second, func() { c.Close() })
+	defer timer.Stop()
+	const payload = "forwarded over SSH"
+	if _, err := io.WriteString(c, payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(c)
+	if err != nil || string(got) != payload {
+		t.Fatalf("echoed = %q, %v; want %q", got, err, payload)
+	}
+}
+
+// waitDialRefused waits for dialing addr to start failing.
+func waitDialRefused(t *testing.T, network, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c, err := net.Dial(network, addr)
+		if err != nil {
+			return
+		}
+		c.Close()
+		if time.Now().After(deadline) {
+			t.Fatalf("%s %s still accepts connections", network, addr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestSSHRemoteTCPForwarding(t *testing.T) {
+	t.Parallel()
+	type bindRequest struct {
+		Addr string
+		Port uint32
+	}
+	// forward asks the server to listen on host, as "ssh -R" does.
+	// [gossh.Client.Listen] would resolve host first.
+	forward := func(t *testing.T, c *gossh.Client, host string) (port uint32, ok bool) {
+		t.Helper()
+		ok, reply, err := c.SendRequest("tcpip-forward", true, gossh.Marshal(&bindRequest{Addr: host}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			var res struct{ Port uint32 }
+			if err := gossh.Unmarshal(reply, &res); err != nil {
+				t.Fatal(err)
+			}
+			port = res.Port
+		}
+		return port, ok
+	}
+
+	t.Run("Shell", func(t *testing.T) {
+		env := setupSSHEnv(t)
+		c := env.sshClient(t)
+		for _, tt := range []struct {
+			host  string
+			allow bool
+		}{
+			{"localhost", true},
+			{"127.0.0.1", true},
+			{"", false},
+			{"0.0.0.0", false},
+			{"::", false},
+			{"192.0.2.1", false},
+			{"example.invalid", false},
+		} {
+			port, ok := forward(t, c, tt.host)
+			if ok != tt.allow {
+				t.Errorf("forward from %q allowed = %v; want %v", tt.host, ok, tt.allow)
+			}
+			if ok && port == 0 {
+				t.Errorf("forward from %q reported port 0", tt.host)
+			}
+		}
+
+		ln, err := c.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go echoListener(ln)
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkEcho(t, conn)
+
+		// One client can't cancel another's forwarding.
+		tcpAddr := ln.Addr().(*net.TCPAddr)
+		if _, _, err := env.sshClient(t).SendRequest("cancel-tcpip-forward", true,
+			gossh.Marshal(&bindRequest{"127.0.0.1", uint32(tcpAddr.Port)})); err != nil {
+			t.Fatal(err)
+		}
+		conn, err = net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("after another client's cancel: %v", err)
+		}
+		checkEcho(t, conn)
+
+		if err := ln.Close(); err != nil {
+			t.Fatal(err)
+		}
+		waitDialRefused(t, "tcp", ln.Addr().String())
+
+		// The server stops listening when the client disconnects.
+		ln, err = c.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+		waitDialRefused(t, "tcp", ln.Addr().String())
+	})
+
+	for name, opts := range sshForwardDenyOptions(t) {
+		t.Run(name, func(t *testing.T) {
+			c := setupSSHEnv(t, opts).sshClient(t)
+			if _, ok := forward(t, c, "127.0.0.1"); ok {
+				t.Error("forwarding allowed; want refused")
+			}
+		})
+	}
+}
+
+func TestSSHUnixSocketForwarding(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("gliderssh doesn't test Unix socket forwarding on Windows")
+	}
+	// Not t.TempDir, whose path can be too long for a socket.
+	dir, err := os.MkdirTemp("", "tailcat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	target := filepath.Join(dir, "target.sock")
+	targetLn, err := net.Listen("unix", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetLn.Close()
+	go echoListener(targetLn)
+
+	t.Run("Shell", func(t *testing.T) {
+		c := setupSSHEnv(t).sshClient(t)
+
+		conn, err := c.Dial("unix", target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkEcho(t, conn)
+
+		remote := filepath.Join(dir, "remote.sock")
+		ln, err := c.ListenUnix(remote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go echoListener(ln)
+		fi, err := os.Stat(remote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := fi.Mode().Perm(), os.FileMode(0600); got != want {
+			t.Errorf("socket mode = %v; want %v", got, want)
+		}
+		conn, err = net.Dial("unix", remote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkEcho(t, conn)
+
+		// An existing file is never replaced.
+		if _, err := c.ListenUnix(target); err == nil {
+			t.Error("listening on an existing socket succeeded; want error")
+		}
+
+		c.Close()
+		waitDialRefused(t, "unix", remote)
+	})
+
+	for name, opts := range sshForwardDenyOptions(t) {
+		t.Run(name, func(t *testing.T) {
+			c := setupSSHEnv(t, opts).sshClient(t)
+			_, err := c.Dial("unix", target)
+			var openErr *gossh.OpenChannelError
+			if !errors.As(err, &openErr) || openErr.Reason != gossh.Prohibited {
+				t.Errorf("dial error = %v; want administratively prohibited", err)
+			}
+			denied := filepath.Join(dir, name+".sock")
+			if _, err := c.ListenUnix(denied); err == nil {
+				t.Error("listening succeeded; want refused")
+			}
+			if _, err := os.Lstat(denied); !os.IsNotExist(err) {
+				t.Errorf("socket exists after refusal: %v", err)
 			}
 		})
 	}
