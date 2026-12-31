@@ -71,13 +71,12 @@ type wireNode struct {
 	STUNPort         int    `cbor:"s,omitempty" json:"STUNPort,omitempty"`
 	DERPPort         int    `cbor:"d,omitempty" json:"DERPPort,omitempty"`
 	InsecureForTests bool   `cbor:"x,omitempty" json:"InsecureForTests,omitempty"`
+	STUNOnly         bool   `cbor:"o,omitempty" json:"STUNOnly,omitempty"`
 }
 
 // wireRegionOf converts a [tailcfg.DERPRegion] (such as one from the
 // control plane's DERP map) to its wire form. Fields tailcat doesn't
-// use (Latitude, Longitude, CanPort80, ...) are dropped, as are
-// STUN-only nodes: they can't relay DERP traffic, which is all an
-// embedded region is for.
+// use (Latitude, Longitude, CanPort80, ...) are dropped.
 func wireRegionOf(r *tailcfg.DERPRegion) *wireRegion {
 	w := &wireRegion{
 		RegionID:   r.RegionID.Int64(),
@@ -85,9 +84,6 @@ func wireRegionOf(r *tailcfg.DERPRegion) *wireRegion {
 		RegionName: r.RegionName,
 	}
 	for _, n := range r.Nodes {
-		if n.STUNOnly {
-			continue
-		}
 		w.Nodes = append(w.Nodes, &wireNode{
 			Name:             n.Name,
 			RegionID:         n.RegionID.Int64(),
@@ -98,6 +94,7 @@ func wireRegionOf(r *tailcfg.DERPRegion) *wireRegion {
 			STUNPort:         n.STUNPort,
 			DERPPort:         n.DERPPort,
 			InsecureForTests: n.InsecureForTests,
+			STUNOnly:         n.STUNOnly,
 		})
 	}
 	return w
@@ -121,6 +118,7 @@ func (w *wireRegion) derpRegion() *tailcfg.DERPRegion {
 			STUNPort:         n.STUNPort,
 			DERPPort:         n.DERPPort,
 			InsecureForTests: n.InsecureForTests,
+			STUNOnly:         n.STUNOnly,
 		})
 	}
 	return r

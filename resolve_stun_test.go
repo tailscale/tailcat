@@ -13,8 +13,8 @@ import (
 )
 
 // TestResolveEmbedsRelayNodes checks that resolving a short address embeds
-// usable DERP relay nodes. STUN-only nodes can't relay DERP traffic and are
-// dropped when the address is encoded (see wireRegionOf), so truncating the
+// usable DERP relay nodes. STUN-only nodes can't relay DERP traffic and
+// Resolve leaves a DERP map's STUN-only nodes out, so truncating the
 // region's raw node list before filtering them can leave a resolved address
 // with fewer than two relay nodes, or none at all, breaking the promise that
 // a resolved address is self-contained and works offline.

@@ -8,8 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/google/go-cmp/cmp"
 	"tailscale.com/tailcfg"
+	"tailscale.com/types/logger"
 )
 
 // wireFieldNames maps the short CBOR field names used by the wire
@@ -37,6 +39,7 @@ var wireFieldNames = map[string]string{
 	"s": "STUNPort",
 	"d": "DERPPort",
 	"x": "InsecureForTests",
+	"o": "STUNOnly",
 }
 
 // TestWireFieldNames verifies that every field of every wire type
@@ -83,7 +86,7 @@ func TestWireFieldNames(t *testing.T) {
 // TestWireRegionRoundTrip tests the mapping between the upstream
 // tailcfg DERP types (as fetched from the control plane's DERP map)
 // and tailcat's wire types: fields tailcat uses survive the round
-// trip, unused fields are dropped, and STUN-only nodes disappear.
+// trip, unused fields are dropped, and STUN-only nodes keep their flag.
 func TestWireRegionRoundTrip(t *testing.T) {
 	in := &tailcfg.DERPRegion{
 		RegionID:   10,
@@ -108,7 +111,7 @@ func TestWireRegionRoundTrip(t *testing.T) {
 				Name:     "10s",
 				RegionID: 10,
 				HostName: "stun-only.tailscale.com",
-				STUNOnly: true, // whole node dropped
+				STUNOnly: true, // must survive
 			},
 			{
 				Name:             "custom",
@@ -136,6 +139,12 @@ func TestWireRegionRoundTrip(t *testing.T) {
 				DERPPort: 8443,
 			},
 			{
+				Name:     "10s",
+				RegionID: 10,
+				HostName: "stun-only.tailscale.com",
+				STUNOnly: true,
+			},
+			{
 				Name:             "custom",
 				HostName:         "my-derp.example.com",
 				IPv6:             "none",
@@ -148,5 +157,73 @@ func TestWireRegionRoundTrip(t *testing.T) {
 	got := wireRegionOf(in).derpRegion()
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("round trip diff (-want +got):\n%s", diff)
+	}
+}
+
+// oldRelayOnlyAddr was made by tailcat v0.8.0, which dropped STUN-only
+// nodes, from a region with one relay node (relay.example.com, STUN
+// off) and one STUN-only node (stun.example.com:3478).
+const oldRelayOnlyAddr = Addr("tcomFwWCABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGFygaFhToGiYWhxcmVsYXkuZXhhbXBsZS5jb21hcyA")
+
+// TestWireSTUNOnlyCompat checks that the STUNOnly field leaves older
+// addresses alone: they still parse, and a region with no STUN-only
+// nodes encodes to the same bytes as before.
+func TestWireSTUNOnlyCompat(t *testing.T) {
+	ci, err := ParseAddr(oldRelayOnlyAddr)
+	if err != nil {
+		t.Fatalf("ParseAddr(old address): %v", err)
+	}
+	if len(ci.Region) != 1 || len(ci.Region[0].Nodes) != 1 {
+		t.Fatalf("old address regions = %v; want one region with one node", logger.AsJSON(ci.Region))
+	}
+	if n := ci.Region[0].Nodes[0]; n.HostName != "relay.example.com" || n.STUNOnly {
+		t.Fatalf("old address node = %v; want relay.example.com, not STUN-only", logger.AsJSON(n))
+	}
+
+	relayOnly := ConnInfo{
+		ServerPublic: ci.ServerPublic,
+		Region: []*tailcfg.DERPRegion{{
+			Nodes: []*tailcfg.DERPNode{{HostName: "relay.example.com", STUNPort: -1}},
+		}},
+	}
+	if got := relayOnly.Addr(); got != oldRelayOnlyAddr {
+		t.Errorf("relay-only region encodes to %s; want the old bytes %s", got, oldRelayOnlyAddr)
+	}
+
+	withSTUN := relayOnly
+	withSTUN.Region = []*tailcfg.DERPRegion{{
+		Nodes: []*tailcfg.DERPNode{
+			{HostName: "relay.example.com", STUNPort: -1},
+			{HostName: "stun.example.com", STUNPort: 3478, STUNOnly: true},
+		},
+	}}
+	back, err := ParseAddr(withSTUN.Addr())
+	if err != nil {
+		t.Fatalf("ParseAddr(new address): %v", err)
+	}
+	nodes := back.Region[0].Nodes
+	if len(nodes) != 2 || nodes[0].STUNOnly || !nodes[1].STUNOnly || nodes[1].STUNPort != 3478 {
+		t.Errorf("new address nodes = %v; want the relay then the STUN-only node", logger.AsJSON(nodes))
+	}
+}
+
+// TestOldClientsIgnoreSTUNOnly verifies that tailcat clients from before
+// the STUNOnly field, whose wire node type has no "o" key, still decode
+// a node that carries it, and so see it as a plain node.
+func TestOldClientsIgnoreSTUNOnly(t *testing.T) {
+	type oldWireNode struct {
+		HostName string `cbor:"h,omitempty"`
+		STUNPort int    `cbor:"s,omitempty"`
+	}
+	x, err := cbor.Marshal(&wireNode{HostName: "stun.example.com", STUNPort: 3478, STUNOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old oldWireNode
+	if err := cbor.Unmarshal(x, &old); err != nil {
+		t.Fatalf("old decoder rejected a STUN-only node: %v", err)
+	}
+	if old.HostName != "stun.example.com" || old.STUNPort != 3478 {
+		t.Errorf("old decoder got %+v; want the node's host and STUN port", old)
 	}
 }
