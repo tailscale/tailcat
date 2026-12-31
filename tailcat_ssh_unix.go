@@ -132,11 +132,31 @@ func runWithPTY(sess ssh.Session, cmd *exec.Cmd, ptyReq ssh.Pty, winCh <-chan ss
 		}()
 	}
 
+	// If the client goes away while the command is still running, hang
+	// it up as OpenSSH does, rather than leaving it (and the pty) running
+	// with nobody attached. The child is a session leader (Setsid), so
+	// its process group ID is its PID.
+	stopHangup := make(chan struct{})
+	hangupDone := make(chan struct{})
+	go func() {
+		defer close(hangupDone)
+		select {
+		case <-sess.Context().Done():
+			unix.Kill(-cmd.Process.Pid, unix.SIGHUP)
+		case <-stopHangup:
+		}
+	}()
+
 	// I/O: session ↔ pty master.
 	go func() {
 		io.Copy(ptmx, sess) // stdin
 	}()
 	io.Copy(sess, ptmx) // stdout (blocks until pty closes)
+
+	// Stop the hangup goroutine before Wait reaps the child, so it can't
+	// signal a process group whose ID has since been reused.
+	close(stopHangup)
+	<-hangupDone
 
 	if err := cmd.Wait(); err != nil {
 		sess.Exit(exitCode(err))
