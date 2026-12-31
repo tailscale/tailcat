@@ -51,7 +51,8 @@ func (s *Server) HandleTailscaleSSHConn(c net.Conn) {
 // sends a command, it is run by the user's shell (PowerShell on
 // Windows); otherwise an interactive login shell is started with a
 // PTY. The SFTP subsystem is served per opts.Files; see [SSHOptions].
-// Local TCP forwarding is also allowed to the server's loopback IP addresses.
+// TCP forwarding is also allowed, to and from the server's loopback
+// addresses, as is forwarding to and from Unix-domain sockets on the server.
 // With opts.Exec, every session instead runs that one command, and
 // nothing else is offered.
 func (s *Server) SSHConnHandler(opts SSHOptions) func(net.Conn) {
@@ -86,14 +87,22 @@ func (s *Server) SSHConnHandler(opts SSHOptions) func(net.Conn) {
 		if h := s.sftpSubsystemHandler(opts); h != nil {
 			subsystems["sftp"] = h
 		}
+		var forwardedTCP ssh.ForwardedTCPHandler
+		var forwardedUnix ssh.ForwardedUnixHandler
 		srv := &ssh.Server{
 			Handler:          handler,
 			PublicKeyHandler: publicKeyHandler,
 			ChannelHandlers: map[string]ssh.ChannelHandler{
-				"session":      ssh.DefaultSessionHandler,
-				"direct-tcpip": ssh.DirectTCPIPHandler,
+				"session":                        ssh.DefaultSessionHandler,
+				"direct-tcpip":                   ssh.DirectTCPIPHandler,
+				"direct-streamlocal@openssh.com": ssh.DirectStreamLocalHandler,
 			},
-			RequestHandlers:   map[string]ssh.RequestHandler{},
+			RequestHandlers: map[string]ssh.RequestHandler{
+				"tcpip-forward":                          forwardedTCP.HandleSSHRequest,
+				"cancel-tcpip-forward":                   forwardedTCP.HandleSSHRequest,
+				"streamlocal-forward@openssh.com":        forwardedUnix.HandleSSHRequest,
+				"cancel-streamlocal-forward@openssh.com": forwardedUnix.HandleSSHRequest,
+			},
 			SubsystemHandlers: subsystems,
 			LocalPortForwardingCallback: func(ctx ssh.Context, host string, port uint32) bool {
 				// File-only and forced-command services must not grant access
@@ -102,6 +111,26 @@ func (s *Server) SSHConnHandler(opts SSHOptions) func(net.Conn) {
 				return opts.Shell && port > 0 && port <= 65535 &&
 					net.ParseIP(host).IsLoopback()
 			},
+			ReversePortForwardingCallback: func(ctx ssh.Context, host string, port uint32) bool {
+				if !opts.Shell {
+					return false
+				}
+				// Like OpenSSH's default (GatewayPorts no), listen only on
+				// loopback. OpenSSH clients send "localhost" when the user
+				// gives no bind address. gliderssh passes the name to
+				// net.Listen, so make sure that it means loopback here.
+				if host == "localhost" {
+					addr, err := net.ResolveTCPAddr("tcp", "localhost:0")
+					return err == nil && addr.IP.IsLoopback()
+				}
+				return net.ParseIP(host).IsLoopback()
+			},
+		}
+		if opts.Shell {
+			// Shell users can already use any socket the server's user can.
+			unixOpts := ssh.UnixForwardingOptions{AllowAll: true}
+			srv.LocalUnixForwardingCallback = ssh.NewLocalUnixForwardingCallback(unixOpts)
+			srv.ReverseUnixForwardingCallback = ssh.NewReverseUnixForwardingCallback(unixOpts)
 		}
 		if publicKeyHandler == nil {
 			srv.NoClientAuthHandler = func(ctx ssh.Context) error { return nil }
