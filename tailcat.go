@@ -1094,8 +1094,15 @@ func (s *Server) DisconnectClient(k key.NodePublic) bool {
 		return false // nothing is connected before Start
 	}
 	s.lb.mu.Lock()
-	defer s.lb.mu.Unlock()
-	return s.lb.removeClientLocked(k)
+	removed := s.lb.removeClientLocked(k)
+	s.lb.mu.Unlock()
+	if removed {
+		// Drop the peer from the WireGuard device too. Otherwise a later
+		// AllowClient for the same key keeps sending through the removed
+		// magicsock endpoint and never discovers its new direct path.
+		s.lb.sys.Engine.Get().SyncDevicePeer(k)
+	}
+	return removed
 }
 
 // TailcatAddr returns the tailcat address that clients use to connect to this
